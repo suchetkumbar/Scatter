@@ -9,6 +9,35 @@ const GRID = 'rgba(232, 236, 243, 0.07)'
 const BASE = 'rgba(232, 236, 243, 0.28)'
 const FONT = '"IBM Plex Sans", system-ui, sans-serif'
 
+// Ticks fade in and out as the view changes instead of popping. State lives per
+// axis id at module level, so it survives the overlay being rebuilt.
+const faders = new Map()
+const FADE_MS = 220
+
+/** values: the ticks wanted now. Returns [{ v, a }] including ticks still fading out. */
+export function fadeTicks(id, values) {
+  const now = performance.now()
+  let f = faders.get(id)
+  if (!f) {
+    // A brand-new axis appears at once; only later changes animate.
+    f = { last: now, ticks: new Map(values.map((v) => [String(v), { v, a: 1, to: 1 }])) }
+    faders.set(id, f)
+  }
+  const dt = Math.min(100, now - f.last)
+  f.last = now
+  const wanted = new Set(values.map(String))
+  for (const v of values) if (!f.ticks.has(String(v))) f.ticks.set(String(v), { v, a: 0, to: 1 })
+  const out = []
+  for (const [k, t] of f.ticks) {
+    t.to = wanted.has(k) ? 1 : 0
+    const step = dt / FADE_MS
+    t.a = t.to > t.a ? Math.min(1, t.a + step) : Math.max(0, t.a - step)
+    if (t.a <= 0 && t.to === 0) f.ticks.delete(k)
+    else out.push({ v: t.v, a: t.a })
+  }
+  return out
+}
+
 export function niceTicks(min, max, count = 6) {
   if (!(max > min)) return [min]
   const span = max - min
@@ -77,35 +106,47 @@ function drawScatter(ctx, v, points, mapping) {
     const step = (span) => [1, 2, 5, 10, 15, 30, 60, 90].find((s) => span / s <= 7) || 90
     const sx = step(lng1 - lng0)
     const sy = step(lat1 - lat0)
-    for (let g = Math.ceil(lng0 / sx) * sx; g <= lng1; g += sx) {
-      if (g < -180 || g > 180) continue
+    const lngs = []
+    for (let g = Math.ceil(lng0 / sx) * sx; g <= lng1; g += sx) if (g >= -180 && g <= 180) lngs.push(+g.toFixed(6))
+    const lats = []
+    for (let g = Math.ceil(lat0 / sy) * sy; g <= lat1; g += sy) if (g >= -85 && g <= 85) lats.push(+g.toFixed(6))
+    for (const { v: g, a } of fadeTicks('geo-x', lngs)) {
       const [px] = v.toScreen(worldX(g), 0)
+      if (px < L - 1 || px > R + 1) continue
+      ctx.globalAlpha = v.alpha * a
       vline(ctx, px, T, B)
       text(ctx, fmtDeg(g, 'E', 'W'), px, B + 16)
     }
-    for (let g = Math.ceil(lat0 / sy) * sy; g <= lat1; g += sy) {
-      if (g < -85 || g > 85) continue
+    for (const { v: g, a } of fadeTicks('geo-y', lats)) {
       const [, py] = v.toScreen(0, worldY(latToMerc(g)))
+      if (py < T - 1 || py > B + 1) continue
+      ctx.globalAlpha = v.alpha * a
       hline(ctx, py, L, R)
       text(ctx, fmtDeg(g, 'N', 'S'), L - 8, py + 4, { align: 'right' })
     }
+    ctx.globalAlpha = v.alpha
     text(ctx, `${mapping.x}`, R, B + 34, { align: 'right', color: INK, weight: 500 })
     text(ctx, `${mapping.y}`, L - 8, T - 12, { align: 'left', color: INK, weight: 500 })
     return
   }
 
-  for (const d of niceTicks(dataX(wx0), dataX(wx1), Math.max(2, Math.floor((R - L) / 110)))) {
+  const xs = niceTicks(dataX(wx0), dataX(wx1), Math.max(2, Math.floor((R - L) / 110)))
+  for (const { v: d, a } of fadeTicks('x', xs)) {
     const [px] = v.toScreen(worldX(d), 0)
     if (px < L - 1 || px > R + 1) continue
+    ctx.globalAlpha = v.alpha * a
     vline(ctx, px, T, B)
     text(ctx, formatTick(d), px, B + 16)
   }
-  for (const d of niceTicks(dataY(wyBot), dataY(wyTop), Math.max(2, Math.floor((B - T) / 80)))) {
+  const ys = niceTicks(dataY(wyBot), dataY(wyTop), Math.max(2, Math.floor((B - T) / 80)))
+  for (const { v: d, a } of fadeTicks('y', ys)) {
     const [, py] = v.toScreen(0, worldY(d))
     if (py < T - 1 || py > B + 1) continue
+    ctx.globalAlpha = v.alpha * a
     hline(ctx, py, L, R)
     text(ctx, formatTick(d), L - 8, py + 4, { align: 'right' })
   }
+  ctx.globalAlpha = v.alpha
   text(ctx, mapping.x, R, B + 34, { align: 'right', color: INK, weight: 500 })
   text(ctx, mapping.y, L - 8, T - 12, { align: 'left', color: INK, weight: 500 })
 }
@@ -154,20 +195,25 @@ function drawDistribution(ctx, v, layout, points, mapping) {
   // Count axis: gridlines across the plot.
   const maxCount = Math.max(...a.counts)
   const [, topY] = v.toScreen(0, a.y0 + Math.ceil(maxCount / a.perRow) * a.dot)
-  for (const c of niceTicks(0, maxCount, Math.max(2, Math.floor((by0 - topY) / 60)))) {
-    if (c === 0) continue
+  const counts = niceTicks(0, maxCount, Math.max(2, Math.floor((by0 - topY) / 60))).filter((c) => c > 0)
+  for (const { v: c, a: fa } of fadeTicks('hist-count', counts)) {
     const [, py] = v.toScreen(0, a.y0 + (c / a.perRow) * a.dot)
+    ctx.globalAlpha = v.alpha * fa
     hline(ctx, py, bx0, bx1)
     text(ctx, formatTick(c), bx0 - 8, py + 4, { align: 'right' })
   }
+  ctx.globalAlpha = v.alpha
   text(ctx, 'Rows', bx0 - 8, topY - 12, { align: 'left', color: INK, weight: 500 })
   hline(ctx, by0, bx0, bx1, BASE)
-  for (const d of niceTicks(vMin, vMax, Math.max(2, Math.floor((bx1 - bx0) / 110)))) {
+  const vals = niceTicks(vMin, vMax, Math.max(2, Math.floor((bx1 - bx0) / 110)))
+  for (const { v: d, a: fa } of fadeTicks('hist-value', vals)) {
     const f = (d - vMin) / (vMax - vMin || 1)
     const [px] = v.toScreen(a.x0 + f * (a.x1 - a.x0), a.y0)
+    ctx.globalAlpha = v.alpha * fa
     vline(ctx, px, by0, by0 + 5, BASE)
     text(ctx, formatTick(d), px, by0 + 18)
   }
+  ctx.globalAlpha = v.alpha
   text(ctx, mapping.value, (bx0 + bx1) / 2, by0 + 38, { color: INK, weight: 500 })
   for (const l of layout.labels) {
     const [px, py] = v.toScreen(l.x, l.y)
@@ -182,11 +228,15 @@ function drawRanked(ctx, v, layout, mapping) {
   text(ctx, `Ranked by ${mapping.value}, highest first`, x0, y0 - 12, { align: 'left', color: INK, weight: 500 })
   const rowPx = v.toScreen(0, a.y0 - a.dot)[1] - y0
   const every = Math.max(1, Math.ceil(26 / Math.max(rowPx, 0.01)))
-  for (let r = 0; r < a.rows; r += every) {
+  const rowsShown = []
+  for (let r = 0; r < a.rows; r += every) rowsShown.push(r)
+  for (const { v: r, a: fa } of fadeTicks('rank', rowsShown)) {
     const [, py] = v.toScreen(a.x0, a.y0 - (r + 0.5) * a.dot)
     if (py < 0 || py > v.H) continue
+    ctx.globalAlpha = v.alpha * fa
     text(ctx, `#${(r * a.cols + 1).toLocaleString()}`, x0 - 8, py + 4, { align: 'right' })
   }
+  ctx.globalAlpha = v.alpha
 }
 
 /**

@@ -59,6 +59,7 @@ const POINT_VERT = /* glsl */ `
   attribute float aCat;
   attribute float aIdx;
   attribute float aOrder;
+  attribute float aBend;
 
   uniform sampler2D tDyn;
   uniform float uUseDyn;
@@ -75,24 +76,52 @@ const POINT_VERT = /* glsl */ `
   uniform float uFocusDim;
   uniform float uPulse;
   uniform float uReplay;
+  uniform float uMorphStep;   // how far uMorph moves during one shutter interval
+  uniform float uTrailSec;    // shutter time for motion trails (0 = off)
+  uniform float uWpp;         // world units per CSS pixel
+  uniform float uDpr;
 
   varying vec3  vColor;
   varying float vAlpha;
   varying float vHover;
+  varying vec2  vDir;         // screen-space direction of travel (y down)
+  varying float vTrail;       // trail length in device pixels
+  varying float vSize;        // dot diameter in device pixels
 
-  float easeInOut(float t) {
-    return t < 0.5 ? 4.0 * t * t * t : 1.0 - pow(-2.0 * t + 2.0, 3.0) / 2.0;
+  // Ease with slight anticipation and overshoot, so arrivals settle like a spring.
+  float easeMorph(float t) {
+    const float c2 = 0.9 * 1.525;
+    return t < 0.5
+      ? (pow(2.0 * t, 2.0) * ((c2 + 1.0) * 2.0 * t - c2)) / 2.0
+      : (pow(2.0 * t - 2.0, 2.0) * ((c2 + 1.0) * (t * 2.0 - 2.0) + c2) + 2.0) / 2.0;
+  }
+  float localT(float m) {
+    return clamp((m - aDelay * uStagger) / (1.0 - uStagger), 0.0, 1.0);
+  }
+  // Every point travels on a gentle arc. Bend is always positive, so all paths
+  // swirl the same way and crossing streams pass on opposite sides.
+  vec2 pathAt(float e) {
+    vec2 a = position.xy;
+    vec2 d = aTarget - a;
+    vec2 perp = vec2(-d.y, d.x);
+    return a + d * e + perp * aBend * 4.0 * e * (1.0 - e);
   }
 
   void main() {
-    float lt = clamp((uMorph - aDelay * uStagger) / (1.0 - uStagger), 0.0, 1.0);
-    float e = easeInOut(lt);
-    vec2 p = mix(position.xy, aTarget, e);
-    vec2 off = uUseDyn > 0.5 ? texture2D(tDyn, aRef).xy : vec2(0.0);
+    float lt = localT(uMorph);
+    float e = easeMorph(lt);
+    vec2 p = pathAt(e);
+    vec2 vel = (p - pathAt(easeMorph(localT(uMorph - uMorphStep)))) / max(uTrailSec, 1e-4);
+    vec2 off = vec2(0.0);
+    if (uUseDyn > 0.5) {
+      vec4 dyn = texture2D(tDyn, aRef);
+      off = dyn.xy;
+      vel += dyn.zw;
+    }
     p += off;
 
     float vis = mix(aVisPrev, aVis, smoothstep(0.0, 1.0, uVisT));
-    float intro = uIntro > 0.5 ? e : 1.0;
+    float intro = uIntro > 0.5 ? clamp(e, 0.0, 1.0) : 1.0;
     // During the assembly, points start as a faint haze and condense as they arrive.
     float alpha = mix(0.07, 1.0, vis) * mix(0.14, 1.0, intro);
     float size = uSize * mix(0.55, 1.0, vis) * mix(0.5, 1.0, intro);
@@ -129,10 +158,17 @@ const POINT_VERT = /* glsl */ `
       gl_PointSize = 0.0;
       return;
     }
+    // Motion trail: distance travelled during the shutter time, in device pixels.
+    float speed = length(vel);
+    float trail = uTrailSec > 0.0 && vHover < 0.5 ? speed * uTrailSec / max(uWpp, 1e-9) * uDpr : 0.0;
+    trail = min(trail, 46.0 * uDpr);
     gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 0.0, 1.0);
-    gl_PointSize = size;
+    gl_PointSize = size + 2.0 * trail + 2.0;
     vColor = col;
     vAlpha = alpha;
+    vDir = speed > 1e-9 ? normalize(vec2(vel.x, -vel.y)) : vec2(1.0, 0.0);
+    vTrail = trail;
+    vSize = size;
   }
 `
 
@@ -142,16 +178,34 @@ const POINT_FRAG = /* glsl */ `
   varying float vAlpha;
   varying float vHover;
 
+  varying vec2  vDir;
+  varying float vTrail;
+  varying float vSize;
+
   void main() {
-    vec2 c = gl_PointCoord * 2.0 - 1.0;
-    float r = dot(c, c);
-    if (r > 1.0) discard;
+    // Sprite-local position in device pixels (y down), centred on the point.
+    float S = vSize + 2.0 * vTrail + 2.0;
+    vec2 q = (gl_PointCoord - 0.5) * S;
+    float R = vSize * 0.5;
+
     if (vHover > 0.5) {
-      gl_FragColor = vec4(r > 0.62 ? vec3(0.97) : vColor, 1.0);
+      float d = length(q);
+      if (d > R) discard;
+      float ring = smoothstep(R * 0.62, R * 0.7, d);
+      gl_FragColor = vec4(mix(vColor, vec3(0.97), ring), 1.0);
       return;
     }
-    float a = 1.0 - smoothstep(0.55, 1.0, r);
-    gl_FragColor = vec4(vColor, a * vAlpha * uOpacity);
+
+    // Distance to a tapered capsule running from the head back along -vDir.
+    float h = vTrail > 0.5 ? clamp(dot(q, -vDir) / vTrail, 0.0, 1.0) : 0.0;
+    float rad = max(0.5, R * mix(1.0, 0.35, h));
+    float d = length(q + vDir * vTrail * h);
+    if (d > rad + 1.0) discard;
+    // Crisp edge with a one-pixel anti-aliased rim; the tail fades out behind.
+    float edge = 1.0 - smoothstep(rad - 1.0, rad + 1.0, d);
+    float a = edge * pow(1.0 - h, 1.6) * vAlpha * uOpacity;
+    if (a < 0.003) discard;
+    gl_FragColor = vec4(vColor, a);
   }
 `
 
@@ -164,7 +218,47 @@ const INTRO_STAGGER = 0.55
 const COLOR_MS = 450
 const VIS_MS = 380
 
-const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+const C2 = 0.9 * 1.525
+/** Mirrors easeMorph in the vertex shader: slight anticipation and overshoot. */
+const easeMorph = (t) =>
+  t < 0.5
+    ? (Math.pow(2 * t, 2) * ((C2 + 1) * 2 * t - C2)) / 2
+    : (Math.pow(2 * t - 2, 2) * ((C2 + 1) * (t * 2 - 2) + C2) + 2) / 2
+const TRAIL_SEC = 0.045
+
+/**
+ * Smooth zoom-and-pan path (van Wijk & Nuij, 2003): far jumps zoom out, travel,
+ * then zoom in, so the viewer keeps their bearings. p = [cx, cy, width].
+ */
+function zoomPath(p0, p1, rho = 1.35) {
+  const [ux0, uy0, w0] = p0
+  const [ux1, uy1, w1] = p1
+  const dx = ux1 - ux0
+  const dy = uy1 - uy0
+  const d2 = dx * dx + dy * dy
+  const rho2 = rho * rho
+  let S
+  let at
+  if (d2 < 1e-18) {
+    S = Math.log(w1 / w0) / rho
+    at = (t) => [ux0 + t * dx, uy0 + t * dy, w0 * Math.exp(rho * t * S)]
+  } else {
+    const d1 = Math.sqrt(d2)
+    const b0 = (w1 * w1 - w0 * w0 + rho2 * rho2 * d2) / (2 * w0 * rho2 * d1)
+    const b1 = (w1 * w1 - w0 * w0 - rho2 * rho2 * d2) / (2 * w1 * rho2 * d1)
+    const r0 = Math.log(Math.sqrt(b0 * b0 + 1) - b0)
+    const r1 = Math.log(Math.sqrt(b1 * b1 + 1) - b1)
+    S = (r1 - r0) / rho
+    at = (t) => {
+      const s = t * S
+      const c0 = Math.cosh(r0)
+      const u = (w0 / (rho2 * d1)) * (c0 * Math.tanh(rho * s + r0) - Math.sinh(r0))
+      return [ux0 + u * dx, uy0 + u * dy, (w0 * c0) / Math.cosh(rho * s + r0)]
+    }
+  }
+  const ms = Math.min(1700, Math.max(550, Math.abs(S) * 520))
+  return { at, ms: Number.isFinite(ms) ? ms : 700 }
+}
 const smooth = (t) => t * t * (3 - 2 * t)
 
 export class CloudRenderer {
@@ -227,6 +321,10 @@ export class CloudRenderer {
         uFocusDim: { value: 0.25 },
         uPulse: { value: 0 },
         uReplay: { value: -1 },
+        uMorphStep: { value: 0 },
+        uTrailSec: { value: TRAIL_SEC },
+        uWpp: { value: 0.01 },
+        uDpr: { value: 1 },
         uOpacity: { value: 0.88 },
       },
     })
@@ -288,6 +386,11 @@ export class CloudRenderer {
     geom.setAttribute('aVis', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1))
     geom.setAttribute('aVisPrev', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1))
     geom.setAttribute('aOrder', new THREE.BufferAttribute(new Float32Array(n), 1))
+    // Per-point arc strength, always positive so every path curves the same way.
+    const bend = new Float32Array(n)
+    for (let i = 0; i < n; i++) bend[i] = 0.1 + Math.random() * 0.12
+    geom.setAttribute('aBend', new THREE.BufferAttribute(bend, 1))
+    this.bend = bend
     geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6)
     this.geometry = geom
     this.cloud = new THREE.Points(geom, this.material)
@@ -456,9 +559,19 @@ export class CloudRenderer {
     const t = Math.min(1, this.anim.morph)
     const S = this.anim.stagger
     for (let i = 0; i < n; i++) {
-      const e = t >= 1 ? 1 : easeInOut(Math.min(1, Math.max(0, (t - this.delay[i] * S) / (1 - S))))
-      out[i * 2] = pos[i * 3] + (this.target[i * 2] - pos[i * 3]) * e
-      out[i * 2 + 1] = pos[i * 3 + 1] + (this.target[i * 2 + 1] - pos[i * 3 + 1]) * e
+      if (t >= 1) {
+        out[i * 2] = this.target[i * 2]
+        out[i * 2 + 1] = this.target[i * 2 + 1]
+        continue
+      }
+      const ax = pos[i * 3]
+      const ay = pos[i * 3 + 1]
+      const e = easeMorph(Math.min(1, Math.max(0, (t - this.delay[i] * S) / (1 - S))))
+      const dx = this.target[i * 2] - ax
+      const dy = this.target[i * 2 + 1] - ay
+      const bump = this.bend[i] * 4 * e * (1 - e)
+      out[i * 2] = ax + dx * e - dy * bump
+      out[i * 2 + 1] = ay + dy * e + dx * bump
     }
     return out
   }
@@ -622,11 +735,21 @@ export class CloudRenderer {
     const cx = (b.minX + b.maxX) / 2 - (left - right) / 2 / scale
     const cy = (b.minY + b.maxY) / 2 + (top - bottom) / 2 / scale
     this.fitHalf = half
-    this.viewTarget = { cx, cy, half }
-    if (!animate || this.reduced) {
-      this.view = { ...this.viewTarget }
+    this.flyTo({ cx, cy, half }, { animate })
+  }
+
+  /** Moves the camera to a view: instantly, or along the smooth zoom path. */
+  flyTo(target, { animate = true } = {}) {
+    this.viewTarget = { ...target }
+    if (!animate || this.reduced || !this.width) {
+      this.flight = null
+      this.view = { ...target }
       this._applyView()
+      return
     }
+    const v = this.view
+    const path = zoomPath([v.cx, v.cy, v.half], [target.cx, target.cy, target.half])
+    this.flight = { path, start: performance.now(), target: { ...target } }
   }
 
   resetView() {
@@ -651,6 +774,10 @@ export class CloudRenderer {
   }
 
   zoomBy(factor, px = this.width / 2, py = this.height / 2) {
+    if (this.flight) {
+      this.flight = null
+      this.viewTarget = { ...this.view }
+    }
     const t = this.viewTarget
     const [wx, wy] = this._toWorld(px, py, t)
     const fit = this.fitHalf || 1
@@ -664,6 +791,16 @@ export class CloudRenderer {
   }
 
   _stepCamera(dt) {
+    if (this.flight) {
+      const f = this.flight
+      const t = Math.min(1, (performance.now() - f.start) / f.path.ms)
+      const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
+      const [cx, cy, half] = t >= 1 ? [f.target.cx, f.target.cy, f.target.half] : f.path.at(e)
+      this.view = { cx, cy, half }
+      this._applyView()
+      if (t >= 1) this.flight = null
+      return
+    }
     const v = this.view
     const t = this.viewTarget
     const k = 1 - Math.exp(-dt * 9)
@@ -712,6 +849,7 @@ export class CloudRenderer {
       return [e.clientX - r.left, e.clientY - r.top]
     }
     const panBy = (dx, dy) => {
+      this.flight = null
       const wpp = this._worldPerPixel()
       this.view.cx -= dx * wpp
       this.view.cy += dy * wpp
@@ -821,6 +959,10 @@ export class CloudRenderer {
         rp.onProgress?.(rp.p, rp.playing)
       }
       u.uMorph.value = a.morph
+      u.uMorphStep.value = (TRAIL_SEC * 1000) / a.morphDur
+      u.uTrailSec.value = this.reduced ? 0 : TRAIL_SEC
+      u.uWpp.value = this._worldPerPixel()
+      u.uDpr.value = this.renderer.getPixelRatio()
       u.uColorT.value = a.color
       u.uVisT.value = a.vis
       u.uFocusAmt.value = a.focus
