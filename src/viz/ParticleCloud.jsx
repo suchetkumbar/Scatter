@@ -21,7 +21,12 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     glow = true,
     quality = 'auto',
     vignette = true,
+    tool = 'pan',
+    lensLocked = false,
+    pinCard,
     onHover,
+    onPin,
+    onSelect,
     className,
   },
   ref,
@@ -31,9 +36,19 @@ const ParticleCloud = forwardRef(function ParticleCloud(
   const loaded = useRef(null)
   const hoverCb = useRef(onHover)
   hoverCb.current = onHover
+  const pinCb = useRef(onPin)
+  pinCb.current = onPin
+  const selectCb = useRef(onSelect)
+  selectCb.current = onSelect
 
   useEffect(() => {
-    const renderer = new CloudRenderer(host.current, { onHover: (h) => hoverCb.current?.(h), quality, vignette })
+    const renderer = new CloudRenderer(host.current, {
+      onHover: (h) => hoverCb.current?.(h),
+      onPin: (i) => pinCb.current?.(i),
+      onSelect: (sel, count) => selectCb.current?.(sel, count),
+      quality,
+      vignette,
+    })
     r.current = renderer
     return () => {
       renderer.dispose()
@@ -77,6 +92,9 @@ const ParticleCloud = forwardRef(function ParticleCloud(
   useEffect(() => r.current?.setPointScale(pointScale), [pointScale])
   useEffect(() => r.current?.setRepel(repel), [repel])
   useEffect(() => r.current?.setGlow(glow), [glow])
+  useEffect(() => r.current?.setTool(tool), [tool])
+  useEffect(() => r.current?.setLensLocked(lensLocked), [lensLocked])
+  useEffect(() => r.current?.setPinCard(pinCard?.current ?? null), [pinCard])
   useEffect(() => {
     if (insets && loaded.current) r.current?.resetView()
   }, [insets])
@@ -86,6 +104,9 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     zoomOut: () => r.current?.zoomBy(1.6),
     reset: () => r.current?.resetView(),
     fitVisible: () => r.current?.fitVisible(),
+    unpin: () => r.current?.unpin(),
+    clearSelection: () => r.current?.clearSelection(),
+    fitSelection: () => r.current?.fitSelection(),
     replay: {
       start: (order, onProgress) => r.current?.startReplay(order, onProgress),
       play: () => r.current?.playReplay(),

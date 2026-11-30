@@ -115,13 +115,53 @@ export default function Explorer({
   const [pointScale, setPointScale] = useState(1)
   const [repel, setRepel] = useState(() => !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
   const [glow, setGlow] = useState(true)
+  const [tool, setTool] = useState('pan')
+  const [lensLocked, setLensLocked] = useState(false)
+  const [pinned, setPinned] = useState(-1)
+  const [selection, setSelection] = useState(null) // { sel: Uint8Array, count }
+  const pinCard = useRef(null)
   const [hover, setHover] = useState(null)
   const [legendFocus, setLegendFocus] = useState(null)
   useEffect(() => {
     setRange([0, 1])
     setCatMask(ALL_ON())
     setHover(null)
+    setPinned(-1)
+    setSelection(null)
   }, [points])
+
+  const onPin = useCallback((i) => setPinned(i), [])
+  const onSelect = useCallback((sel, count) => setSelection(sel ? { sel, count } : null), [])
+
+  // What the lasso caught: value summary and the groups it contains.
+  const selStats = useMemo(() => {
+    if (!selection) return null
+    const vr = points.valueRange
+    const vals = []
+    const byCat = new Map()
+    for (let i = 0; i < points.count; i++) {
+      if (!selection.sel[i]) continue
+      if (vr && points.values[i] >= 0) vals.push(points.values[i])
+      const c = points.cats[i]
+      if (c >= 0) byCat.set(c, (byCat.get(c) || 0) + 1)
+    }
+    let value = null
+    if (vals.length) {
+      const sorted = Float32Array.from(vals).sort()
+      const raw = (t) => vr[0] + t * (vr[1] - vr[0])
+      const mid = sorted.length >> 1
+      value = {
+        min: raw(sorted[0]),
+        median: raw(sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2),
+        max: raw(sorted[sorted.length - 1]),
+      }
+    }
+    const groups = points.categories
+      .map((c) => ({ ...c, n: byCat.get(c.slot) || 0 }))
+      .filter((c) => c.n > 0)
+      .sort((a, b) => b.n - a.n)
+    return { value, groups }
+  }, [selection, points])
 
   const visibility = useMemo(() => {
     const vis = new Float32Array(points.count)
@@ -180,6 +220,13 @@ export default function Explorer({
     if (compact) return
     const onKey = (e) => {
       if (e.target.closest('input, textarea, select, [contenteditable]')) return
+      if (e.key === 'Escape') {
+        setTool('pan')
+        cloud.current?.unpin()
+        cloud.current?.clearSelection()
+        return
+      }
+      if (e.key === 'l' || e.key === 'L') return setTool((t) => (t === 'lasso' ? 'pan' : 'lasso'))
       if (e.key === '+' || e.key === '=') cloud.current?.zoomIn()
       else if (e.key === '-' || e.key === '_') cloud.current?.zoomOut()
       else if (e.key === '0') cloud.current?.reset()
@@ -225,6 +272,11 @@ export default function Explorer({
         pointScale={pointScale}
         repel={repel}
         glow={glow}
+        tool={tool}
+        lensLocked={lensLocked}
+        pinCard={pinCard}
+        onPin={onPin}
+        onSelect={onSelect}
         quality={quality}
         vignette={!compact}
         reducedMotion={reduced}
@@ -248,6 +300,48 @@ export default function Explorer({
 
       {!compact && (
         <aside className="panel explorer-panel" aria-label="View controls">
+          {selection && selStats && (
+            <section className="selection-section">
+              <h3 className="row-between">
+                <span>
+                  <span className="num">{selection.count.toLocaleString()}</span> points selected
+                </span>
+                <button className="link-btn" onClick={() => cloud.current?.clearSelection()}>
+                  Clear
+                </button>
+              </h3>
+              {selStats.value && (
+                <dl className="stats">
+                  <div>
+                    <dt>Lowest</dt>
+                    <dd className="num">{formatNumber(selStats.value.min)}</dd>
+                  </div>
+                  <div>
+                    <dt>Median</dt>
+                    <dd className="num">{formatNumber(selStats.value.median)}</dd>
+                  </div>
+                  <div>
+                    <dt>Highest</dt>
+                    <dd className="num">{formatNumber(selStats.value.max)}</dd>
+                  </div>
+                </dl>
+              )}
+              {selStats.groups.length > 0 && (
+                <ul className="sel-groups">
+                  {selStats.groups.slice(0, 5).map((g) => (
+                    <li key={g.slot}>
+                      <span className="swatch" style={{ background: g.color, borderColor: g.color }} />
+                      <span className="legend-name">{g.name}</span>
+                      <span className="legend-count">{Math.round((g.n / selection.count) * 100)}%</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <button className="btn small outline" onClick={() => cloud.current?.fitSelection()}>
+                Zoom to selection
+              </button>
+            </section>
+          )}
           {stats && (
             <section>
               <h3>{mapping.value} of shown points</h3>
@@ -436,10 +530,46 @@ export default function Explorer({
               <FitShownIcon />
             </button>
           )}
+          <button
+            className={tool === 'lasso' ? 'on' : ''}
+            aria-pressed={tool === 'lasso'}
+            onClick={() => setTool((t) => (t === 'lasso' ? 'pan' : 'lasso'))}
+            aria-label="Lasso select"
+            title="Lasso select (L). Draw around points to select them"
+          >
+            <LassoIcon />
+          </button>
+          <button
+            className={lensLocked ? 'on' : ''}
+            aria-pressed={lensLocked}
+            onClick={() => setLensLocked((v) => !v)}
+            aria-label="Magnifier"
+            title="Magnifier. Or hold Shift while pointing"
+          >
+            <LensIcon />
+          </button>
         </div>
       )}
 
-      {row && <Tooltip row={row} mapping={mapping} x={hover.x} y={hover.y} />}
+      {!compact && tool === 'lasso' && (
+        <p className="tool-hint">Draw around points to select them. Press Esc to finish.</p>
+      )}
+
+      {!compact && (
+        <div ref={pinCard} className="pin-card" style={{ visibility: 'hidden' }} aria-live="polite">
+          {pinned >= 0 && rows[points.rowIndex[pinned]] && (
+            <>
+              <button className="pin-close" onClick={() => cloud.current?.unpin()} aria-label="Close">
+                ×
+              </button>
+              <RowDetails row={rows[points.rowIndex[pinned]]} mapping={mapping} />
+              <p className="pin-note">Lines connect the six nearest points in this view.</p>
+            </>
+          )}
+        </div>
+      )}
+
+      {row && hover.index !== pinned && <Tooltip row={row} mapping={mapping} x={hover.x} y={hover.y} />}
     </div>
   )
 }
@@ -487,6 +617,21 @@ const ReplayIcon = () => (
     <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" strokeLinecap="round" />
     <path d="M2 2.5v3h3" strokeLinecap="round" strokeLinejoin="round" />
     <path d="M7 5.8v4.4L10.4 8Z" fill="currentColor" stroke="none" />
+  </svg>
+)
+
+const LassoIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+    <path d="M8 2.5c3.3 0 6 1.7 6 3.8S11.3 10 8 10c-1 0-1.9-.1-2.7-.4" strokeDasharray="2.2 1.6" />
+    <path d="M5.3 9.6C3.4 9 2 7.8 2 6.3 2 4.2 4.7 2.5 8 2.5" />
+    <path d="M4.6 9.4c-.8.8-.9 2-.2 2.8.7.8 2 .8 2.7 0" strokeLinecap="round" />
+  </svg>
+)
+const LensIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+    <circle cx="7" cy="7" r="4.6" />
+    <path d="M10.4 10.4 14 14" strokeLinecap="round" />
+    <circle cx="7" cy="7" r="1.3" fill="currentColor" stroke="none" />
   </svg>
 )
 
@@ -547,13 +692,22 @@ function Tooltip({ row, mapping, x, y }) {
     setPos({ left: Math.max(8, left), top })
   }, [x, y, row])
 
+  return (
+    <div ref={ref} className="tooltip" style={pos} role="tooltip">
+      <RowDetails row={row} mapping={mapping} />
+    </div>
+  )
+}
+
+/** A row's fields, with the mapped columns first. */
+function RowDetails({ row, mapping }) {
   const title = mapping.label ? row[mapping.label] : null
   const priority = [mapping.category, mapping.value, mapping.x, mapping.y].filter(Boolean)
   const keys = [...new Set([...priority, ...Object.keys(row)])].filter((k) => k !== mapping.label)
   const shown = keys.slice(0, 14)
 
   return (
-    <div ref={ref} className="tooltip" style={pos} role="tooltip">
+    <>
       {title !== null && title !== undefined && title !== '' && <div className="tooltip-title">{String(title)}</div>}
       <dl>
         {shown.map((k) => (
@@ -570,6 +724,6 @@ function Tooltip({ row, mapping, x, y }) {
         ))}
       </dl>
       {keys.length > shown.length && <div className="tooltip-more">{keys.length - shown.length} more fields</div>}
-    </div>
+    </>
   )
 }

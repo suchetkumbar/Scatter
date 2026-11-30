@@ -65,6 +65,7 @@ const POINT_VERT = /* glsl */ `
   attribute float aIdx;
   attribute float aOrder;
   attribute float aBend;
+  attribute float aSel;
 
   uniform sampler2D tDyn;
   uniform float uUseDyn;
@@ -87,6 +88,13 @@ const POINT_VERT = /* glsl */ `
   uniform float uDpr;
   uniform float uSpread;      // >1 when zoomed out on dense data: dots soften into a density glow
   uniform float uLinear;      // 1 in the glow pipeline (colours are blended in linear light)
+  uniform float uPin;         // index of the pinned point (-1 = none)
+  uniform float uSelAmt;      // 0..1 strength of the lasso selection highlight
+  uniform float uSelPulse;
+  uniform float uLens;        // 0..1 magnifier strength
+  uniform vec2  uLensC;
+  uniform float uLensR;
+  uniform float uLensK;
 
   varying float vSoft;
   varying vec3  vColor;
@@ -135,6 +143,16 @@ const POINT_VERT = /* glsl */ `
     float size = uSize * mix(0.55, 1.0, vis) * mix(0.5, 1.0, intro);
     vec3 col = mix(aColorPrev, aColor, uColorT);
 
+    // Lasso selection: chosen points pop, everything else steps back.
+    if (uSelAmt > 0.001) {
+      if (aSel > 0.5) {
+        size *= 1.0 + 0.35 * uSelAmt + uSelPulse;
+        col = mix(col, vec3(1.0), 0.1 * uSelAmt);
+      } else {
+        alpha *= mix(1.0, 0.16, uSelAmt);
+      }
+    }
+
     if (uFocusAmt > 0.001) {
       if (abs(aCat - uFocusCat) < 0.5) {
         size *= 1.0 + 0.3 * uFocusAmt + uPulse;
@@ -156,7 +174,7 @@ const POINT_VERT = /* glsl */ `
     col = mix(col, vec3(1.0), energy * 0.45);
     size *= 1.0 + energy * 0.6;
 
-    vHover = abs(aIdx - uHover) < 0.5 ? 1.0 : 0.0;
+    vHover = abs(aIdx - uHover) < 0.5 || abs(aIdx - uPin) < 0.5 ? 1.0 : 0.0;
     if (vHover > 0.5) {
       size *= 2.6;
       alpha = 1.0;
@@ -166,6 +184,17 @@ const POINT_VERT = /* glsl */ `
       gl_PointSize = 0.0;
       return;
     }
+    // Magnifier: a fisheye around the cursor spreads and enlarges the points under it.
+    if (uLens > 0.001) {
+      vec2 d = p - uLensC;
+      float r = length(d) / uLensR;
+      if (r < 1.0 && r > 1e-6) {
+        float f = (uLensK + 1.0) * r / (uLensK * r + 1.0);
+        p = uLensC + d * mix(1.0, f / r, uLens);
+        size *= 1.0 + uLens * 1.3 * (1.0 - r);
+      }
+    }
+
     // Overview: soften and widen each dot when zoomed out on dense data.
     vSoft = clamp((uSpread - 1.0) / 1.6, 0.0, 1.0);
     if (vHover < 0.5) {
@@ -328,10 +357,18 @@ function zoomPath(p0, p1, rho = 1.35) {
 const smooth = (t) => t * t * (3 - 2 * t)
 
 export class CloudRenderer {
-  constructor(container, { onHover, onMorphEnd, quality = 'auto', vignette = true } = {}) {
+  constructor(container, { onHover, onMorphEnd, onPin, onSelect, quality = 'auto', vignette = true } = {}) {
     this.container = container
     this.onHover = onHover || (() => {})
     this.onMorphEnd = onMorphEnd || (() => {})
+    this.onPin = onPin || (() => {})
+    this.onSelect = onSelect || (() => {})
+    this.tool = 'pan'
+    this.lens = { amt: 0, on: false, locked: false }
+    this.pinned = null // { i, neighbors, at }
+    this.lasso = null // { pts: [[x, y], ...] }
+    this.sel = { amt: 0, target: 0, at: 0, has: false }
+    this.pinCard = null
     this.repel = true
     this.reduced = false
     this.points = null
@@ -399,6 +436,13 @@ export class CloudRenderer {
         uWpp: { value: 0.01 },
         uDpr: { value: 1 },
         uSpread: { value: 1 },
+        uPin: { value: -1 },
+        uSelAmt: { value: 0 },
+        uSelPulse: { value: 0 },
+        uLens: { value: 0 },
+        uLensC: { value: new THREE.Vector2() },
+        uLensR: { value: 0.1 },
+        uLensK: { value: 3.2 },
         uLinear: { value: 0 },
         uOpacity: { value: 0.88 },
       },
@@ -468,6 +512,10 @@ export class CloudRenderer {
     for (let i = 0; i < n; i++) bend[i] = 0.1 + Math.random() * 0.12
     geom.setAttribute('aBend', new THREE.BufferAttribute(bend, 1))
     this.bend = bend
+    geom.setAttribute('aSel', new THREE.BufferAttribute(new Float32Array(n), 1))
+    this.selected = new Uint8Array(n)
+    this.sel = { amt: 0, target: 0, at: 0, has: false }
+    this.unpin()
     geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6)
     this.geometry = geom
     this.cloud = new THREE.Points(geom, this.material)
@@ -515,6 +563,7 @@ export class CloudRenderer {
     this.material.uniforms.uIntro.value = 0
     this.material.uniforms.uStagger.value = MORPH_STAGGER
     this._setHover(-1)
+    this.unpin()
     if (this.baseTex) {
       const b = this.baseTex.image.data
       for (let i = 0; i < n; i++) {
@@ -607,6 +656,152 @@ export class CloudRenderer {
     if (this.bloomPass) this.bloomPass.enabled = this.bloomOn
     // The glow pipeline paints its own background; the flat one shows the page's.
     this.renderer.setClearColor(0x000000, 0)
+  }
+
+  // ───────────── exploration: lens, pin, lasso ─────────────
+
+  /** 'pan' (drag moves the view) or 'lasso' (drag draws a selection). */
+  setTool(tool) {
+    this.tool = tool
+    this.lasso = null
+    this.renderer.domElement.style.cursor = tool === 'lasso' ? 'crosshair' : ''
+  }
+
+  /** Keeps the magnifier on without holding Shift (for touch screens). */
+  setLensLocked(on) {
+    this.lens.locked = on
+  }
+
+  /** The DOM element that should follow the pinned point (an info card). */
+  setPinCard(el) {
+    this.pinCard = el
+  }
+
+  /** Focuses one point: fly to it, pulse rings, lines to its nearest neighbours. */
+  pin(i) {
+    if (i < 0 || !this.points) return this.unpin()
+    const neighbors = this._nearest(i, 6)
+    this.pinned = { i, neighbors, at: performance.now() }
+    this.material.uniforms.uPin.value = i
+    this._setHover(-1)
+    // Frame the point with its neighbours, never zooming out from where we are.
+    const x = this.target[i * 2]
+    const y = this.target[i * 2 + 1]
+    let far = 0
+    for (const j of neighbors) far = Math.max(far, Math.hypot(this.target[j * 2] - x, this.target[j * 2 + 1] - y))
+    const fit = this.fitHalf || 1
+    const half = Math.min(this.viewTarget.half, Math.max(far * 3.2, fit / 40))
+    const scale = this.height / (2 * half)
+    const { top, right, bottom, left } = this.insets
+    this.flyTo({ cx: x - (left - right) / 2 / scale, cy: y + (top - bottom) / 2 / scale, half })
+    this.onPin(i)
+  }
+
+  unpin() {
+    if (!this.pinned) return
+    this.pinned = null
+    this.material.uniforms.uPin.value = -1
+    if (this.pinCard) this.pinCard.style.visibility = 'hidden'
+    this.onPin(-1)
+  }
+
+  clearSelection() {
+    if (!this.geometry || !this.sel.has) return
+    this.sel.target = 0
+    this.sel.has = false
+    this.onSelect(null)
+  }
+
+  /** Frames the selected points. */
+  fitSelection() {
+    if (!this.sel.has) return
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+    for (let i = 0; i < this.points.count; i++) {
+      if (!this.selected[i]) continue
+      const x = this.target[i * 2], y = this.target[i * 2 + 1]
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+    }
+    const pad = Math.max(maxX - minX, maxY - minY) * 0.08 + 0.01
+    this.fit({ minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad })
+  }
+
+  _finishLasso() {
+    const poly = this.lasso?.pts
+    this.lasso = null
+    if (!poly || poly.length < 3) return
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+    for (const [x, y] of poly) {
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y)
+    }
+    const n = this.points.count
+    const sel = new Uint8Array(n)
+    let count = 0
+    for (let i = 0; i < n; i++) {
+      if (!this.visible[i]) continue
+      const [px, py] = this._toScreen(this.target[i * 2], this.target[i * 2 + 1])
+      if (px < x0 || px > x1 || py < y0 || py > y1) continue
+      if (insidePolygon(px, py, poly)) {
+        sel[i] = 1
+        count++
+      }
+    }
+    if (!count) return this.clearSelection()
+    this.selected = sel
+    const a = this.geometry.getAttribute('aSel')
+    for (let i = 0; i < n; i++) a.array[i] = sel[i]
+    a.needsUpdate = true
+    this.sel = { amt: this.sel.has ? this.sel.amt : 0, target: 1, at: performance.now(), has: true }
+    this.onSelect(sel, count)
+  }
+
+  /** k nearest shown points to point i in the current layout (grid search). */
+  _nearest(i, k) {
+    const { G, cellStart, items, cellX, cellY } = this.grid
+    const x = this.target[i * 2]
+    const y = this.target[i * 2 + 1]
+    const cx = cellX(x)
+    const cy = cellY(y)
+    const best = []
+    for (let ring = 0; ring < G; ring++) {
+      for (let gy = cy - ring; gy <= cy + ring; gy++) {
+        for (let gx = cx - ring; gx <= cx + ring; gx++) {
+          if (gx < 0 || gy < 0 || gx >= G || gy >= G) continue
+          if (Math.max(Math.abs(gx - cx), Math.abs(gy - cy)) !== ring) continue
+          const c = gy * G + gx
+          for (let m = cellStart[c]; m < cellStart[c + 1]; m++) {
+            const j = items[m]
+            if (j === i || !this.visible[j]) continue
+            const d = Math.hypot(this.target[j * 2] - x, this.target[j * 2 + 1] - y)
+            best.push([d, j])
+          }
+        }
+      }
+      // One extra ring after reaching k guarantees the true nearest are found.
+      if (best.length >= k && ring > 0) {
+        best.sort((a, b) => a[0] - b[0])
+        if (best.length >= k) return best.slice(0, k).map((b) => b[1])
+      }
+    }
+    best.sort((a, b) => a[0] - b[0])
+    return best.slice(0, k).map((b) => b[1])
+  }
+
+  /** Where the magnifier draws a world point (mirrors the vertex shader). */
+  _lensMap(x, y) {
+    const u = this.material.uniforms
+    const amt = this.lens.amt
+    if (amt < 0.001) return [x, y]
+    const dx = x - u.uLensC.value.x
+    const dy = y - u.uLensC.value.y
+    const r = Math.hypot(dx, dy) / u.uLensR.value
+    if (r >= 1 || r < 1e-6) return [x, y]
+    const K = u.uLensK.value
+    const f = ((K + 1) * r) / (K * r + 1)
+    const s = 1 + (f / r - 1) * amt
+    return [u.uLensC.value.x + dx * s, u.uLensC.value.y + dy * s]
   }
 
   /** User toggle: glow where points overlap (on) or flat alpha blending (off). */
@@ -757,7 +952,8 @@ export class CloudRenderer {
     const moved = Math.hypot(m.px - m.lastPx, m.py - m.lastPy)
     m.lastPx = m.px
     m.lastPy = m.py
-    const active = m.inside && !this.dragging && this.repel && !this.reduced && !this.morphing
+    const active =
+      m.inside && !this.dragging && this.repel && !this.reduced && !this.morphing && this.lens.amt < 0.01 && !this.lasso
     const target = active ? Math.min(1, moved / 6) : 0
     m.speed += (target - m.speed) * (target > m.speed ? 0.5 : 0.12)
     const radius = REPEL_RADIUS_PX * wpp
@@ -801,6 +997,7 @@ export class CloudRenderer {
   _pick(px, py) {
     if (!this.points || !this.grid || this.morphing) return -1
     const [wx, wy] = this._toWorld(px, py)
+    if (this.lens.amt > 0.01) return this._pickLens(wx, wy)
     const r = PICK_RADIUS_PX * this._worldPerPixel()
     const { G, cellStart, items, cellX, cellY } = this.grid
     const x0 = cellX(wx - r), x1 = cellX(wx + r), y0 = cellY(wy - r), y1 = cellY(wy + r)
@@ -816,6 +1013,35 @@ export class CloudRenderer {
           const dy = pos[i * 2 + 1] - wy
           const d = dx * dx + dy * dy
           if (d <= bestD && this.visible[i] && (!this.replay.order || this.replay.order[i] <= this.replay.p)) {
+            bestD = d
+            best = i
+          }
+        }
+      }
+    }
+    return best
+  }
+
+  /** Picking under the magnifier: compare against where points are drawn. */
+  _pickLens(wx, wy) {
+    const u = this.material.uniforms
+    const R = u.uLensR.value
+    const lx = u.uLensC.value.x
+    const ly = u.uLensC.value.y
+    const { G, cellStart, items, cellX, cellY } = this.grid
+    const pr = PICK_RADIUS_PX * this._worldPerPixel()
+    const x0 = cellX(lx - R - pr), x1 = cellX(lx + R + pr), y0 = cellY(ly - R - pr), y1 = cellY(ly + R + pr)
+    let best = -1
+    let bestD = pr * pr
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const c = cy * G + cx
+        for (let k = cellStart[c]; k < cellStart[c + 1]; k++) {
+          const i = items[k]
+          if (!this.visible[i]) continue
+          const [mx, my] = this._lensMap(this.target[i * 2], this.target[i * 2 + 1])
+          const d = (mx - wx) ** 2 + (my - wy) ** 2
+          if (d <= bestD) {
             bestD = d
             best = i
           }
@@ -1000,6 +1226,13 @@ export class CloudRenderer {
 
     this._onMove = (e) => {
       const [x, y] = local(e)
+      if (this.lasso) {
+        const last = this.lasso.pts[this.lasso.pts.length - 1]
+        if (Math.hypot(x - last[0], y - last[1]) > 3) this.lasso.pts.push([x, y])
+        this.mouse.px = x
+        this.mouse.py = y
+        return
+      }
       if (pointers.has(e.pointerId)) {
         const prev = pointers.get(e.pointerId)
         pointers.set(e.pointerId, [x, y])
@@ -1023,6 +1256,12 @@ export class CloudRenderer {
     this._onDown = (e) => {
       el.setPointerCapture(e.pointerId)
       const p = local(e)
+      if (this.tool === 'lasso' && pointers.size === 0) {
+        this.lasso = { pts: [p] }
+        this._setHover(-1)
+        pointers.set(e.pointerId, p)
+        return
+      }
       pointers.set(e.pointerId, p)
       downAt = pointers.size === 1 ? p : null
       this.dragging = true
@@ -1033,13 +1272,20 @@ export class CloudRenderer {
     this._onUp = (e) => {
       const p = local(e)
       pointers.delete(e.pointerId)
+      if (this.lasso) {
+        this._finishLasso()
+        return
+      }
       if (pointers.size === 0) {
         this.dragging = false
-        el.style.cursor = ''
+        el.style.cursor = this.tool === 'lasso' ? 'crosshair' : ''
+        // A click or tap without dragging focuses the point under it, or clears focus.
         if (downAt && Math.hypot(p[0] - downAt[0], p[1] - downAt[1]) < 6) {
           this.mouse.px = p[0]
           this.mouse.py = p[1]
-          this._setHover(this._pick(p[0], p[1]))
+          const hit = this._pick(p[0], p[1])
+          if (hit >= 0) this.pin(hit)
+          else this.unpin()
         }
       }
       downAt = null
@@ -1066,6 +1312,13 @@ export class CloudRenderer {
     el.addEventListener('pointerleave', this._onLeave)
     el.addEventListener('wheel', this._onWheel, { passive: false })
     el.addEventListener('dblclick', this._onDbl)
+    this._onKey = (e) => {
+      if (e.key !== 'Shift') return
+      if (e.target.closest?.('input, textarea, select, [contenteditable]')) return
+      this.lens.on = e.type === 'keydown'
+    }
+    window.addEventListener('keydown', this._onKey)
+    window.addEventListener('keyup', this._onKey)
   }
 
   // ───────────── frame ─────────────
@@ -1107,6 +1360,22 @@ export class CloudRenderer {
       u.uColorT.value = a.color
       u.uVisT.value = a.vis
       u.uFocusAmt.value = a.focus
+      // Magnifier follows the pointer and eases in and out.
+      const lensWanted = (this.lens.on || this.lens.locked) && this.mouse.inside && !this.morphing ? 1 : 0
+      this.lens.amt += (lensWanted - this.lens.amt) * (this.reduced ? 1 : 1 - Math.exp(-dt * 14))
+      if (this.lens.amt < 0.002) this.lens.amt = 0
+      u.uLens.value = this.lens.amt
+      if (this.lens.amt > 0) {
+        const [lx, ly] = this._toWorld(this.mouse.px, this.mouse.py)
+        u.uLensC.value.set(lx, ly)
+        u.uLensR.value = 130 * this._worldPerPixel()
+      }
+      // Selection eases in, with one pulse when it changes.
+      const sl = this.sel
+      sl.amt += (sl.target - sl.amt) * (this.reduced ? 1 : 1 - Math.exp(-dt * 10))
+      const sAge = (performance.now() - sl.at) / 1000
+      u.uSelAmt.value = sl.amt
+      u.uSelPulse.value = this.reduced || !sl.has ? 0 : 0.45 * Math.exp(-sAge * 3) * Math.abs(Math.sin(sAge * 8))
       const zoom = (this.fitHalf || 1) / this.view.half
       const dpr = this.renderer.getPixelRatio()
       u.uSize.value = this.basePointSize * this.pointScale * Math.min(4, Math.max(0.7, Math.pow(zoom, 0.45))) * dpr
@@ -1140,6 +1409,96 @@ export class CloudRenderer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, this.width, this.height)
     if (!this.cloud) return
+    this._drawLayoutOverlay(ctx)
+    ctx.globalAlpha = 1
+    this._drawExploration(ctx)
+  }
+
+  /** Lens ring, pinned-point rings and neighbour lines, lasso outline, pin card. */
+  _drawExploration(ctx) {
+    const now = performance.now()
+    if (this.lens.amt > 0.01) {
+      ctx.globalAlpha = this.lens.amt
+      ctx.strokeStyle = 'rgba(232, 236, 243, 0.55)'
+      ctx.lineWidth = 1.2
+      ctx.beginPath()
+      ctx.arc(this.mouse.px, this.mouse.py, 130, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.globalAlpha = 1
+    }
+    if (this.pinned) {
+      const { i, neighbors, at } = this.pinned
+      const age = (now - at) / 1000
+      const [px, py] = this._toScreen(this.target[i * 2], this.target[i * 2 + 1])
+      // Neighbour lines draw outward one after another.
+      neighbors.forEach((j, k) => {
+        const t = this.reduced ? 1 : Math.min(1, Math.max(0, (age - 0.25 - k * 0.07) / 0.45))
+        if (t <= 0) return
+        const e = 1 - Math.pow(1 - t, 3)
+        const [qx, qy] = this._toScreen(this.target[j * 2], this.target[j * 2 + 1])
+        ctx.strokeStyle = 'rgba(232, 236, 243, 0.5)'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(px, py)
+        ctx.lineTo(px + (qx - px) * e, py + (qy - py) * e)
+        ctx.stroke()
+        if (t >= 1) {
+          ctx.beginPath()
+          ctx.arc(qx, qy, 5, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+      })
+      // Three expanding rings, then a steady one.
+      if (!this.reduced) {
+        for (let r = 0; r < 3; r++) {
+          const t = age - r * 0.18
+          if (t < 0 || t > 1.1) continue
+          ctx.strokeStyle = `rgba(232, 236, 243, ${0.6 * (1 - t / 1.1)})`
+          ctx.lineWidth = 1.5
+          ctx.beginPath()
+          ctx.arc(px, py, 8 + t * 46, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+      }
+      ctx.strokeStyle = 'rgba(232, 236, 243, 0.9)'
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      ctx.arc(px, py, 11, 0, Math.PI * 2)
+      ctx.stroke()
+      this._placePinCard(px, py)
+    }
+    if (this.lasso && this.lasso.pts.length > 1) {
+      const pts = this.lasso.pts
+      ctx.beginPath()
+      ctx.moveTo(pts[0][0], pts[0][1])
+      for (const [x, y] of pts) ctx.lineTo(x, y)
+      ctx.closePath()
+      ctx.fillStyle = 'rgba(232, 236, 243, 0.06)'
+      ctx.fill()
+      ctx.setLineDash([6, 5])
+      ctx.lineDashOffset = -((now / 40) % 11)
+      ctx.strokeStyle = 'rgba(232, 236, 243, 0.85)'
+      ctx.lineWidth = 1.2
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+  }
+
+  /** Keeps the pinned point's info card beside it, on whichever side has room. */
+  _placePinCard(px, py) {
+    const el = this.pinCard
+    if (!el) return
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    const right = this.width - this.insets.right
+    let x = px + 22
+    if (x + w > right - 8) x = px - 22 - w
+    const y = Math.min(this.height - h - 8, Math.max(8, py - h / 2))
+    el.style.transform = `translate(${Math.round(Math.max(8, x))}px, ${Math.round(y)}px)`
+    el.style.visibility = px < -20 || py < -20 || px > this.width + 20 || py > this.height + 20 ? 'hidden' : 'visible'
+  }
+
+  _drawLayoutOverlay(ctx) {
     const p = this.anim.morph
     const intro = this.material.uniforms.uIntro.value > 0.5
     let draw = this.overlay
@@ -1183,6 +1542,8 @@ export class CloudRenderer {
     el.removeEventListener('pointerleave', this._onLeave)
     el.removeEventListener('wheel', this._onWheel)
     el.removeEventListener('dblclick', this._onDbl)
+    window.removeEventListener('keydown', this._onKey)
+    window.removeEventListener('keyup', this._onKey)
     this._disposeCloud()
     this.composer?.dispose()
     this.material.dispose()
@@ -1202,4 +1563,15 @@ function boundsOfTarget(pos, n) {
     if (y > maxY) maxY = y
   }
   return n ? { minX, maxX, minY, maxY } : { minX: -1, maxX: 1, minY: -1, maxY: 1 }
+}
+
+/** Even-odd point-in-polygon test (screen pixels). */
+function insidePolygon(x, y, poly) {
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i]
+    const [xj, yj] = poly[j]
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside
+  }
+  return inside
 }
