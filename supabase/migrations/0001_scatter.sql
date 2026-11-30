@@ -98,7 +98,8 @@ create policy "share link reads a shared dataset"
   using (
     is_shared
     and share_token is not null
-    and share_token::text = (current_setting('request.headers', true)::json ->> 'x-share-token')
+    -- nullif: an unset/reset setting reads as '' and ''::json would raise.
+    and share_token::text = (nullif(current_setting('request.headers', true), '')::json ->> 'x-share-token')
   );
 
 -- ───────────────────────────── Storage ─────────────────────────────

@@ -87,6 +87,7 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState(false)
   const input = useRef(null)
+  const cancelRename = useRef(false)
 
   useEffect(() => {
     if (editing) input.current?.select()
@@ -109,13 +110,20 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
     }
   }
 
-  const saveName = () =>
-    run(async () => {
+  const saveName = () => {
+    if (cancelRename.current) {
+      cancelRename.current = false
+      setName(d.name)
+      setEditing(false)
+      return
+    }
+    return run(async () => {
       const next = name.trim()
       setEditing(false)
       if (!next || next === d.name) return setName(d.name)
       onChange(await renameDataset(d.id, next.slice(0, 120)))
     })
+  }
 
   const toggleShare = () => run(async () => onChange(await setShared(d.id, !d.is_shared)))
 
@@ -149,8 +157,8 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
             onKeyDown={(e) => {
               if (e.key === 'Enter') e.currentTarget.blur()
               if (e.key === 'Escape') {
-                setName(d.name)
-                setEditing(false)
+                cancelRename.current = true
+                e.currentTarget.blur()
               }
             }}
           />

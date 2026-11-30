@@ -140,6 +140,7 @@ src/
     Explorer.jsx          viewer UI: legend, range filter, tooltip, controls
   pages/                  Landing, Login, ResetPassword, Dashboard, NewDataset, Viewer, SharedView
 supabase/migrations/0001_scatter.sql
+supabase/tests/                   RLS test suite (plain Postgres + Supabase stand-ins)
 tests/parse.test.js
 ```
 
@@ -155,6 +156,36 @@ screen pixels, so it feels the same at every zoom level. Users can switch the ef
 and it starts off when the OS asks for reduced motion.
 
 ---
+
+## Testing the security rules
+
+`supabase/tests/` contains an RLS test suite that runs the real migration against
+plain PostgreSQL (15+), with small stand-ins for Supabase's `auth` / `storage`
+schemas and API roles. It checks, as an owner, another user and an anonymous
+link holder, that:
+
+- owners can only create rows and files under their own id, and can't set or keep share tokens, transfer ownership, or re-point files,
+- other users can't read, change, delete or list another user's rows or files,
+- a share link exposes exactly one row (without `owner_id`), read-only, plus its file, and never a bucket listing,
+- turning sharing off kills both the row and the file access for the old link, and re-sharing mints a new token,
+- the 100,000-row limit is also enforced by the database.
+
+```bash
+createdb scatter_rls_test
+psql -d scatter_rls_test -v ON_ERROR_STOP=1 -f supabase/tests/00_supabase_stubs.sql
+psql -d scatter_rls_test -v ON_ERROR_STOP=1 -f supabase/migrations/0001_scatter.sql
+psql -d scatter_rls_test -f supabase/tests/10_rls_test.sql     # prints PASS lines, ends with ALL RLS TESTS PASSED
+dropdb scatter_rls_test
+```
+
+Use a throwaway database: the stubs create the `anon`, `authenticated` and `service_role` roles.
+
+## Troubleshooting
+
+- **"Scatter is not configured yet"**: the two `VITE_SUPABASE_*` variables are missing. Set them and restart `npm run dev`, or redeploy on Vercel.
+- **Google sign-in returns to the wrong place or errors with `redirect_to` not allowed**: add the exact origin to Supabase **Redirect URLs** (see step 3).
+- **A share link says "no longer shared"**: the owner turned sharing off, or turned it off and on again, which issues a new link.
+- **Upload fails with a policy error**: the SQL hasn't been run in this project, or the bucket isn't named `datasets`.
 
 ## SQL: tables, storage and RLS
 
@@ -261,7 +292,8 @@ create policy "share link reads a shared dataset"
   using (
     is_shared
     and share_token is not null
-    and share_token::text = (current_setting('request.headers', true)::json ->> 'x-share-token')
+    -- nullif: an unset/reset setting reads as '' and ''::json would raise.
+    and share_token::text = (nullif(current_setting('request.headers', true), '')::json ->> 'x-share-token')
   );
 
 -- ───────────────────────────── Storage ─────────────────────────────

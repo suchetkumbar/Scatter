@@ -448,20 +448,31 @@ export class CloudRenderer {
       this.mouse.py = y
       if (!this.dragging) this._setHover(this._pick(x, y))
     }
+    let downAt = null
     this._onDown = (e) => {
       el.setPointerCapture(e.pointerId)
-      pointers.set(e.pointerId, local(e))
+      const p = local(e)
+      pointers.set(e.pointerId, p)
+      downAt = pointers.size === 1 ? p : null
       this.dragging = true
       el.style.cursor = 'grabbing'
       this._setHover(-1)
       pinch = null
     }
     this._onUp = (e) => {
+      const p = local(e)
       pointers.delete(e.pointerId)
       if (pointers.size === 0) {
         this.dragging = false
         el.style.cursor = ''
+        // A tap or click without dragging inspects the point under it (touch has no hover).
+        if (downAt && Math.hypot(p[0] - downAt[0], p[1] - downAt[1]) < 6) {
+          this.mouse.px = p[0]
+          this.mouse.py = p[1]
+          this._setHover(this._pick(p[0], p[1]))
+        }
       }
+      downAt = null
       pinch = null
     }
     this._onLeave = () => {
