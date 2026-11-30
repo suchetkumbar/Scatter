@@ -10,6 +10,8 @@ import ResetPassword from './pages/ResetPassword.jsx'
 // three.js only loads on the pages that draw the cloud.
 const Viewer = lazy(() => import('./pages/Viewer.jsx'))
 const SharedView = lazy(() => import('./pages/SharedView.jsx'))
+// Dev-only harness: the full viewer on sample data, no sign-in. Removed from production builds.
+const DevViewer = import.meta.env.DEV ? lazy(() => import('./pages/DevViewer.jsx')) : null
 
 const Loading = () => <div className="page-center muted">Loading…</div>
 
@@ -46,6 +48,7 @@ export default function App() {
               </ProtectedRoute>
             }
           />
+          {DevViewer && <Route path="/dev/viewer" element={<DevViewer />} />}
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>

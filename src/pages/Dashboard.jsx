@@ -32,7 +32,7 @@ export default function Dashboard() {
             <p className="muted">Every dataset is private until you turn on its share link.</p>
           </div>
           <div className="row gap">
-            <Link className="btn ghost" to="/app/new?sample=1">
+            <Link className="btn outline" to="/app/new?sample=1">
               Load sample dataset
             </Link>
             <Link className="btn primary" to="/app/new">
@@ -60,7 +60,7 @@ export default function Dashboard() {
               <Link className="btn primary" to="/app/new?sample=1">
                 Load the sample dataset
               </Link>
-              <Link className="btn ghost" to="/app/new">
+              <Link className="btn outline" to="/app/new">
                 Upload a file
               </Link>
             </div>
@@ -135,12 +135,10 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
 
   const m = d.mapping || {}
   const mappingSummary = [
-    m.mode === 'geo' ? `${m.y} / ${m.x}` : `${m.x} × ${m.y}`,
-    m.value && `value: ${m.value}`,
-    m.category && `category: ${m.category}`,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+    m.mode === 'geo' ? `Map of ${m.y}, ${m.x}` : `${m.x} against ${m.y}`,
+    m.value && `value ${m.value}`,
+    m.category && `grouped by ${m.category}`,
+  ].filter(Boolean)
 
   return (
     <li className={`dataset card ${busy ? 'busy' : ''}`}>
@@ -168,12 +166,12 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
           </Link>
         )}
         <div className="dataset-meta muted small">
-          <span>{d.row_count.toLocaleString()} rows</span>
+          <span className="num">{d.row_count.toLocaleString()} rows</span>
           <span>{d.file_type.toUpperCase()}</span>
           <span>{fmtSize(d.size_bytes)}</span>
           <span>{fmtDate(d.created_at)}</span>
         </div>
-        <div className="muted small mono truncate">{mappingSummary}</div>
+        <div className="muted small truncate">{mappingSummary.join(', ')}</div>
       </div>
 
       <div className="dataset-share">

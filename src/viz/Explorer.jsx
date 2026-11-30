@@ -99,8 +99,8 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
             <h1>{title}</h1>
             <p className="muted">
               {visibleCount.toLocaleString()} of {points.count.toLocaleString()} points shown
-              {points.skipped > 0 && ` · ${points.skipped.toLocaleString()} rows without valid coordinates`}
-              {meta && <> · {meta}</>}
+              {points.skipped > 0 && `, ${points.skipped.toLocaleString()} rows without valid coordinates`}
+              {meta && <>. {meta}.</>}
             </p>
           </div>
           <div className="explorer-actions">{actions}</div>
@@ -141,7 +141,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                 />
               )}
               <RangeSlider value={range} onChange={setRange} />
-              <div className="range-labels mono">
+              <div className="range-labels">
                 <span>{formatNumber(valAt(range[0]))}</span>
                 <span>{formatNumber(valAt(range[1]))}</span>
               </div>
@@ -171,19 +171,19 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                       aria-pressed={catMask[c.slot]}
                       onClick={(e) => toggleCat(c.slot, e.altKey || e.metaKey)}
                       onDoubleClick={() => toggleCat(c.slot, true)}
-                      title={c.members ? c.members.slice(0, 30).join(', ') : 'Click to toggle · double-click to show only this'}
+                      title={c.members ? c.members.slice(0, 30).join(', ') : 'Click to hide or show. Double-click to show only this.'}
                     >
                       <span
                         className="swatch"
                         style={{ background: colorMode === 'category' ? c.color : 'transparent', borderColor: c.color }}
                       />
                       <span className="legend-name">{c.name}</span>
-                      <span className="legend-count mono">{c.count.toLocaleString()}</span>
+                      <span className="legend-count">{c.count.toLocaleString()}</span>
                     </button>
                   </li>
                 ))}
               </ul>
-              <p className="hint">Click to toggle · double-click to show only one</p>
+              <p className="hint">Click to hide or show. Double-click to show only one.</p>
             </section>
           )}
 
@@ -222,7 +222,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
         </div>
       )}
 
-      {!compact && <p className="explorer-help muted">Scroll to zoom · drag to pan · hover a point for details</p>}
+      {!compact && <p className="explorer-help">Scroll to zoom, drag to pan, point at a dot for its details</p>}
 
       {row && <Tooltip row={row} mapping={mapping} x={hover.x} y={hover.y} />}
     </div>
@@ -286,7 +286,7 @@ function Tooltip({ row, mapping, x, y }) {
         {shown.map((k) => (
           <div key={k} className={priority.includes(k) ? 'key-field' : ''}>
             <dt>{k}</dt>
-            <dd className={typeof row[k] === 'number' ? 'mono' : ''}>
+            <dd className={typeof row[k] === 'number' ? 'num' : ''}>
               {row[k] === null || row[k] === undefined || row[k] === ''
                 ? '—'
                 : typeof row[k] === 'number'

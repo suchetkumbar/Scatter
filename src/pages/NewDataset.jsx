@@ -99,7 +99,7 @@ export default function NewDataset() {
     <div className="page">
       <TopBar>
         <Link to="/app" className="btn ghost">
-          ← Datasets
+          Your datasets
         </Link>
       </TopBar>
       <main className="container">
@@ -229,7 +229,7 @@ function MappingStep({ parsed, file, mapping, setMapping, name, setName, problem
       {list.map((c) => (
         <option key={c.name} value={c.name}>
           {c.name}
-          {c.type === 'number' ? ' (number)' : ` (text · ${c.distinct >= 1000 ? '1000+' : c.distinct} distinct)`}
+          {c.type === 'number' ? ', number' : `, text with ${c.distinct >= 1000 ? '1,000+' : c.distinct} distinct values`}
         </option>
       ))}
     </>
@@ -241,10 +241,11 @@ function MappingStep({ parsed, file, mapping, setMapping, name, setName, problem
         <div>
           <h1>Map your columns</h1>
           <p className="muted">
-            {file.name} · {rows.length.toLocaleString()} rows · {columns.length} columns
+            {file.name} has {rows.length.toLocaleString()} rows and {columns.length} columns. Choose which ones
+            position, colour and label each point.
           </p>
         </div>
-        <button className="btn ghost" onClick={onBack} disabled={saving}>
+        <button className="btn outline" onClick={onBack} disabled={saving}>
           Choose another file
         </button>
       </div>
@@ -336,7 +337,7 @@ function MappingStep({ parsed, file, mapping, setMapping, name, setName, problem
               {sampleRows.map((r, i) => (
                 <tr key={i}>
                   {columns.map((c) => (
-                    <td key={c.name} className={`${c.type === 'number' ? 'mono num' : ''} ${highlighted.has(c.name) ? 'hl' : ''}`}>
+                    <td key={c.name} className={`${c.type === 'number' ? 'num' : ''} ${highlighted.has(c.name) ? 'hl' : ''}`}>
                       {r[c.name] === null || r[c.name] === undefined ? '' : String(r[c.name])}
                     </td>
                   ))}

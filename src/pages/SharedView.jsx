@@ -37,7 +37,7 @@ export default function SharedView() {
       rows={state.rows}
       mapping={state.ds.mapping}
       title={state.ds.name}
-      meta="shared read-only"
+      meta="View-only link"
       actions={
         <Link className="btn ghost" to="/">
           Make your own with Scatter

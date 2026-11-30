@@ -57,8 +57,8 @@ export default function MiniPreview({ rows, mapping, colorMode }) {
       )}
       {points && points.count > 0 && (
         <div className="mini-caption">
-          Preview of {points.count.toLocaleString()} {rows.length > MAX_PREVIEW ? 'sampled ' : ''}rows
-          {skipped > 0 && ` · ${skipped.toLocaleString()} skipped (no valid X/Y)`}
+          Showing {points.count.toLocaleString()} {rows.length > MAX_PREVIEW ? 'sampled ' : ''}rows.
+          {skipped > 0 && ` ${skipped.toLocaleString()} rows skipped because X or Y isn’t a number.`}
         </div>
       )}
     </div>

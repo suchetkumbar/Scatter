@@ -18,24 +18,20 @@ export default function Landing() {
       </div>
       <TopBar />
       <main className="landing-copy">
-        <h1>
-          Your data,
-          <br />
-          as a cloud you can touch.
-        </h1>
+        <h1>See every row of your data.</h1>
         <p>
-          Drop in a CSV or JSON file, map its columns, and explore every row as a particle. Sweep the cursor through it,
-          filter it by value or category, and share a read-only link when you're ready.
+          Upload a CSV or JSON file and Scatter turns each row into a particle. Sweep through it, filter it by value
+          or group, and share a view-only link when you’re ready.
         </p>
         <div className="landing-cta">
           <Link className="btn primary" to={user ? '/app' : '/login'}>
-            {user ? 'Open your datasets' : 'Get started, it’s free'}
+            {user ? 'Open your datasets' : 'Start for free'}
           </Link>
-          <Link className="btn ghost" to={user ? '/app/new?sample=1' : '/login'}>
+          <Link className="btn outline" to={user ? '/app/new?sample=1' : '/login'}>
             Try the sample dataset
           </Link>
         </div>
-        <p className="hint">Move your cursor through the galaxy behind this text.</p>
+        <p className="hint">The galaxy on this page is sample data. Move your pointer through it.</p>
       </main>
     </div>
   )

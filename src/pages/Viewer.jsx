@@ -55,12 +55,12 @@ export default function Viewer() {
       rows={rows}
       mapping={ds.mapping}
       title={ds.name}
-      meta={ds.is_shared ? 'shared via link' : 'private'}
+      meta={ds.is_shared ? 'Anyone with the link can view it' : 'Only you can see it'}
       actions={
         <>
           {shareError && <span className="alert error small">{shareError}</span>}
           <Link className="btn ghost" to="/app">
-            ← Datasets
+            Your datasets
           </Link>
           <button className="btn ghost" onClick={toggleShare}>
             {ds.is_shared ? 'Stop sharing' : 'Create share link'}
