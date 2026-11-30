@@ -1,20 +1,87 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import ParticleCloud from './ParticleCloud.jsx'
-import {
-  buildPoints,
-  colorArray,
-  formatNumber,
-  SEQUENTIAL_STOPS,
-  MAX_CATEGORY_SLOTS,
-} from '../lib/points.js'
+import { requestLayout } from './layoutClient.js'
+import { makeOverlay } from './axes.js'
+import { availableLayouts, computeLayout } from '../lib/layouts.js'
+import { buildPoints, colorArray, formatNumber, SEQUENTIAL_STOPS, MAX_CATEGORY_SLOTS } from '../lib/points.js'
 
 const ALL_ON = () => new Array(MAX_CATEGORY_SLOTS + 1).fill(true)
 
-/** Full-screen interactive viewer: the cloud plus its controls, legend and tooltip. */
-export default function Explorer({ rows, mapping, title, meta, actions, compact = false }) {
-  const cloud = useRef(null)
-  const points = useMemo(() => buildPoints(rows, mapping), [rows, mapping])
+function useReducedMotion() {
+  const query = '(prefers-reduced-motion: reduce)'
+  const [reduced, setReduced] = useState(() => window.matchMedia?.(query).matches ?? false)
+  useEffect(() => {
+    const m = window.matchMedia?.(query)
+    if (!m) return
+    const on = () => setReduced(m.matches)
+    m.addEventListener('change', on)
+    return () => m.removeEventListener('change', on)
+  }, [])
+  return reduced
+}
 
+/** Screen space the cloud should avoid: header, side panel, layout bar. */
+function useInsets(compact) {
+  const calc = useCallback(() => {
+    if (compact) return { top: 76, right: 36, bottom: 64, left: 36 }
+    const w = window.innerWidth
+    const h = window.innerHeight
+    if (w <= 640) return { top: 120, right: 16, bottom: Math.round(h * 0.42) + 76, left: 48 }
+    return { top: 92, right: 316, bottom: 112, left: 76 }
+  }, [compact])
+  const [insets, setInsets] = useState(calc)
+  useEffect(() => {
+    let t
+    const on = () => {
+      clearTimeout(t)
+      t = setTimeout(() => setInsets(calc()), 120)
+    }
+    window.addEventListener('resize', on)
+    return () => {
+      clearTimeout(t)
+      window.removeEventListener('resize', on)
+    }
+  }, [calc])
+  return insets
+}
+
+/**
+ * The viewer: the particle cloud plus its controls. `compact` hides all chrome
+ * (used on the landing page); `layout` / `onLayoutChange` make the layout controlled.
+ */
+export default function Explorer({ rows, mapping, title, meta, actions, compact = false, layout: layoutProp, onLayoutChange }) {
+  const cloud = useRef(null)
+  const reduced = useReducedMotion()
+  const insets = useInsets(compact)
+  const points = useMemo(() => buildPoints(rows, mapping), [rows, mapping])
+  const layouts = useMemo(() => availableLayouts(points), [points])
+
+  // ── layout ──
+  const scatterLayout = useMemo(() => computeLayout('scatter', points), [points])
+  const [ls, setLs] = useState(null)
+  const current = ls && ls.points === points ? ls : { points, kind: 'scatter', layout: scatterLayout }
+  const [pending, setPending] = useState(null)
+  const reqId = useRef(0)
+  const switchTo = useCallback(
+    (kind) => {
+      const id = ++reqId.current
+      setPending(kind)
+      requestLayout(kind, points)
+        .then((L) => {
+          if (id !== reqId.current) return
+          setLs({ points, kind, layout: L })
+          onLayoutChange?.(kind)
+        })
+        .finally(() => id === reqId.current && setPending(null))
+    },
+    [points, onLayoutChange],
+  )
+  useEffect(() => {
+    if (layoutProp && layoutProp !== current.kind) switchTo(layoutProp)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutProp])
+
+  // ── colour ──
   const modes = useMemo(() => {
     const m = []
     if (points.categories.length) m.push(['category', 'Category'])
@@ -24,46 +91,89 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
   }, [points])
   const [colorMode, setColorMode] = useState(modes[0][0])
   useEffect(() => setColorMode(modes[0][0]), [modes])
+  const colors = useMemo(() => colorArray(points, colorMode), [points, colorMode])
 
+  // ── filters ──
   const [range, setRange] = useState([0, 1])
   const [catMask, setCatMask] = useState(ALL_ON)
   const [pointScale, setPointScale] = useState(1)
   const [repel, setRepel] = useState(() => !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
   const [hover, setHover] = useState(null)
+  const [legendFocus, setLegendFocus] = useState(null)
   useEffect(() => {
     setRange([0, 1])
     setCatMask(ALL_ON())
     setHover(null)
   }, [points])
 
-  const colors = useMemo(() => colorArray(points, colorMode), [points, colorMode])
-  const filter = useMemo(() => ({ range, catMask }), [range, catMask])
-
-  const visibleCount = useMemo(() => {
-    let n = 0
+  const visibility = useMemo(() => {
+    const vis = new Float32Array(points.count)
     const [lo, hi] = range
     for (let i = 0; i < points.count; i++) {
       const v = points.values[i]
-      if (v >= 0 && (v < lo - 1e-6 || v > hi + 1e-6)) continue
       const c = points.cats[i]
-      if (c >= 0 && !catMask[c]) continue
-      n++
+      vis[i] = (v >= 0 && (v < lo - 1e-6 || v > hi + 1e-6)) || (c >= 0 && !catMask[c]) ? 0 : 1
     }
-    return n
+    return vis
   }, [points, range, catMask])
+  const visibleCount = useMemo(() => visibility.reduce((a, v) => a + v, 0), [visibility])
+
+  // ── summary of what is shown (deferred so dragging the range stays smooth) ──
+  const deferredVis = useDeferredValue(visibility)
+  const stats = useMemo(() => {
+    const vr = points.valueRange
+    if (!vr || deferredVis.length !== points.count) return null
+    const vals = []
+    for (let i = 0; i < points.count; i++) if (deferredVis[i] && points.values[i] >= 0) vals.push(points.values[i])
+    if (!vals.length) return { min: null, median: null, max: null }
+    const sorted = Float32Array.from(vals).sort()
+    const raw = (t) => vr[0] + t * (vr[1] - vr[0])
+    const mid = sorted.length >> 1
+    const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    return { min: raw(sorted[0]), median: raw(median), max: raw(sorted[sorted.length - 1]) }
+  }, [points, deferredVis])
+
+  // ── highlight: legend hover is strong; a hovered point lightly highlights its group ──
+  const hoverCat = hover && points.categories.length ? points.cats[hover.index] : -1
+  const focus = useMemo(
+    () =>
+      legendFocus !== null
+        ? { slot: legendFocus, dim: 0.2 }
+        : hoverCat >= 0 && colorMode === 'category'
+          ? { slot: hoverCat, dim: 0.55 }
+          : null,
+    [legendFocus, hoverCat, colorMode],
+  )
+
+  const overlay = useMemo(
+    () =>
+      makeOverlay({
+        layout: current.layout,
+        points,
+        mapping,
+        showAxes: !compact,
+        focusSlot: focus?.slot ?? null,
+      }),
+    [current.layout, points, mapping, compact, focus?.slot],
+  )
 
   const onHover = useCallback((h) => setHover(h), [])
 
   useEffect(() => {
+    if (compact) return
     const onKey = (e) => {
       if (e.target.closest('input, textarea, select, [contenteditable]')) return
       if (e.key === '+' || e.key === '=') cloud.current?.zoomIn()
       else if (e.key === '-' || e.key === '_') cloud.current?.zoomOut()
       else if (e.key === '0') cloud.current?.reset()
+      else if (/^[1-4]$/.test(e.key)) {
+        const l = layouts[+e.key - 1]
+        if (l?.enabled) switchTo(l.id)
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [compact, layouts, switchTo])
 
   const toggleCat = (slot, solo) =>
     setCatMask((m) => {
@@ -79,6 +189,8 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
   const row = hover ? rows[points.rowIndex[hover.index]] : null
   const vr = points.valueRange
   const valAt = (t) => (vr ? vr[0] + t * (vr[1] - vr[0]) : t)
+  const maxCatCount = Math.max(1, ...points.categories.map((c) => c.count))
+  const filtered = visibleCount < points.count
 
   return (
     <div className={`explorer ${compact ? 'compact' : ''}`}>
@@ -87,9 +199,14 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
         className="explorer-canvas"
         points={points}
         colors={colors}
-        filter={filter}
+        layout={current.layout}
+        overlay={overlay}
+        visibility={visibility}
+        focus={focus}
+        insets={insets}
         pointScale={pointScale}
         repel={repel}
+        reducedMotion={reduced}
         onHover={onHover}
       />
 
@@ -98,7 +215,8 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
           <div className="explorer-title">
             <h1>{title}</h1>
             <p className="muted">
-              {visibleCount.toLocaleString()} of {points.count.toLocaleString()} points shown
+              <span className="num">{visibleCount.toLocaleString()}</span> of{' '}
+              <span className="num">{points.count.toLocaleString()}</span> points shown
               {points.skipped > 0 && `, ${points.skipped.toLocaleString()} rows without valid coordinates`}
               {meta && <>. {meta}.</>}
             </p>
@@ -109,10 +227,30 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
 
       {!compact && (
         <aside className="panel explorer-panel" aria-label="View controls">
+          {stats && (
+            <section>
+              <h3>{mapping.value} of shown points</h3>
+              <dl className="stats">
+                <div>
+                  <dt>Lowest</dt>
+                  <dd className="num">{formatNumber(stats.min)}</dd>
+                </div>
+                <div>
+                  <dt>Median</dt>
+                  <dd className="num">{formatNumber(stats.median)}</dd>
+                </div>
+                <div>
+                  <dt>Highest</dt>
+                  <dd className="num">{formatNumber(stats.max)}</dd>
+                </div>
+              </dl>
+            </section>
+          )}
+
           {modes.length > 1 && (
             <section>
               <h3>Colour by</h3>
-              <div className="segmented" role="radiogroup">
+              <div className="segmented" role="radiogroup" aria-label="Colour by">
                 {modes.map(([k, label]) => (
                   <button
                     key={k}
@@ -130,9 +268,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
 
           {vr && (
             <section>
-              <h3>
-                {mapping.value} <span className="muted">range</span>
-              </h3>
+              <h3>Show {mapping.value} between</h3>
               {colorMode === 'value' && (
                 <div
                   className="ramp"
@@ -147,7 +283,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
               </div>
               {(range[0] > 0 || range[1] < 1) && (
                 <button className="link-btn" onClick={() => setRange([0, 1])}>
-                  Reset range
+                  Show the full range
                 </button>
               )}
             </section>
@@ -163,7 +299,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                   </button>
                 )}
               </h3>
-              <ul className="legend">
+              <ul className="legend" onMouseLeave={() => setLegendFocus(null)}>
                 {points.categories.map((c) => (
                   <li key={c.slot}>
                     <button
@@ -171,7 +307,10 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                       aria-pressed={catMask[c.slot]}
                       onClick={(e) => toggleCat(c.slot, e.altKey || e.metaKey)}
                       onDoubleClick={() => toggleCat(c.slot, true)}
-                      title={c.members ? c.members.slice(0, 30).join(', ') : 'Click to hide or show. Double-click to show only this.'}
+                      onMouseEnter={() => catMask[c.slot] && setLegendFocus(c.slot)}
+                      onFocus={() => catMask[c.slot] && setLegendFocus(c.slot)}
+                      onBlur={() => setLegendFocus(null)}
+                      title={c.members ? c.members.slice(0, 30).join(', ') : undefined}
                     >
                       <span
                         className="swatch"
@@ -179,11 +318,16 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                       />
                       <span className="legend-name">{c.name}</span>
                       <span className="legend-count">{c.count.toLocaleString()}</span>
+                      <span
+                        className="legend-bar"
+                        style={{ width: `${(c.count / maxCatCount) * 100}%`, background: c.color }}
+                        aria-hidden
+                      />
                     </button>
                   </li>
                 ))}
               </ul>
-              <p className="hint">Click to hide or show. Double-click to show only one.</p>
+              <p className="hint">Point at a group to find it. Click to hide or show; double-click to show only it.</p>
             </section>
           )}
 
@@ -202,10 +346,31 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
             </label>
             <label className="check-row">
               <input type="checkbox" checked={repel} onChange={(e) => setRepel(e.target.checked)} />
-              <span>Cursor pushes points</span>
+              <span>Pointer pushes points</span>
             </label>
           </section>
         </aside>
+      )}
+
+      {!compact && (
+        <nav className="layout-switch" aria-label="Arrange points">
+          <div className="segmented">
+            {layouts.map((l, i) => (
+              <button
+                key={l.id}
+                className={current.kind === l.id ? 'on' : ''}
+                aria-pressed={current.kind === l.id}
+                aria-busy={pending === l.id}
+                disabled={!l.enabled}
+                title={l.enabled ? `${l.label} (key ${i + 1})` : l.reason}
+                onClick={() => switchTo(l.id)}
+              >
+                <LayoutIcon id={l.id} />
+                {l.label}
+              </button>
+            ))}
+          </div>
+        </nav>
       )}
 
       {!compact && (
@@ -216,18 +381,71 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
           <button onClick={() => cloud.current?.zoomOut()} aria-label="Zoom out" title="Zoom out (−)">
             −
           </button>
-          <button onClick={() => cloud.current?.reset()} aria-label="Reset view" title="Reset view (0)">
-            ⤢
+          <button onClick={() => cloud.current?.reset()} aria-label="Show everything" title="Show everything (0)">
+            <FitIcon />
           </button>
+          {filtered && (
+            <button onClick={() => cloud.current?.fitVisible()} aria-label="Zoom to shown points" title="Zoom to shown points">
+              <FitShownIcon />
+            </button>
+          )}
         </div>
       )}
-
-      {!compact && <p className="explorer-help">Scroll to zoom, drag to pan, point at a dot for its details</p>}
 
       {row && <Tooltip row={row} mapping={mapping} x={hover.x} y={hover.y} />}
     </div>
   )
 }
+
+function LayoutIcon({ id }) {
+  const common = { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'currentColor' }
+  if (id === 'scatter')
+    return (
+      <svg {...common}>
+        <circle cx="3.5" cy="11" r="1.4" />
+        <circle cx="7" cy="5" r="1.4" />
+        <circle cx="10" cy="9.5" r="1.4" />
+        <circle cx="13" cy="3.5" r="1.4" />
+        <circle cx="6" cy="12.5" r="1.1" />
+      </svg>
+    )
+  if (id === 'groups')
+    return (
+      <svg {...common}>
+        <circle cx="5" cy="8" r="3.6" />
+        <circle cx="12" cy="6" r="2.4" />
+        <circle cx="12" cy="12" r="1.6" />
+      </svg>
+    )
+  if (id === 'distribution')
+    return (
+      <svg {...common}>
+        <rect x="1.5" y="10" width="2.6" height="4.5" rx="0.6" />
+        <rect x="5" y="5" width="2.6" height="9.5" rx="0.6" />
+        <rect x="8.5" y="2.5" width="2.6" height="12" rx="0.6" />
+        <rect x="12" y="8" width="2.6" height="6.5" rx="0.6" />
+      </svg>
+    )
+  return (
+    <svg {...common}>
+      {[0, 1, 2].map((r) =>
+        [0, 1, 2].map((c) => <circle key={`${r}${c}`} cx={3.5 + c * 4.5} cy={3.5 + r * 4.5} r={1.6 - r * 0.35} />),
+      )}
+    </svg>
+  )
+}
+
+const FitIcon = () => (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+    <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
+  </svg>
+)
+const FitShownIcon = () => (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+    <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
+    <circle cx="8" cy="8" r="2" fill="currentColor" stroke="none" />
+  </svg>
+)
 
 function RangeSlider({ value, onChange }) {
   const [lo, hi] = value
@@ -241,7 +459,7 @@ function RangeSlider({ value, onChange }) {
         max="1"
         step="0.001"
         value={lo}
-        aria-label="Minimum value"
+        aria-label="Lowest value shown"
         onChange={(e) => onChange([Math.min(+e.target.value, hi), hi])}
       />
       <input
@@ -250,7 +468,7 @@ function RangeSlider({ value, onChange }) {
         max="1"
         step="0.001"
         value={hi}
-        aria-label="Maximum value"
+        aria-label="Highest value shown"
         onChange={(e) => onChange([lo, Math.max(+e.target.value, lo)])}
       />
     </div>
@@ -286,7 +504,7 @@ function Tooltip({ row, mapping, x, y }) {
         {shown.map((k) => (
           <div key={k} className={priority.includes(k) ? 'key-field' : ''}>
             <dt>{k}</dt>
-            <dd className={typeof row[k] === 'number' ? 'num' : ''}>
+            <dd>
               {row[k] === null || row[k] === undefined || row[k] === ''
                 ? '—'
                 : typeof row[k] === 'number'
@@ -296,8 +514,7 @@ function Tooltip({ row, mapping, x, y }) {
           </div>
         ))}
       </dl>
-      {keys.length > shown.length && <div className="tooltip-more">+{keys.length - shown.length} more fields</div>}
+      {keys.length > shown.length && <div className="tooltip-more">{keys.length - shown.length} more fields</div>}
     </div>
   )
 }
-

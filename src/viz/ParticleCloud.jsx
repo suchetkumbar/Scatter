@@ -1,13 +1,31 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import { CloudRenderer } from './CloudRenderer.js'
 
-/** React wrapper around CloudRenderer. Props update the renderer without rebuilding it. */
+/**
+ * React wrapper around CloudRenderer. A new `points` object loads a dataset (with
+ * the assembly animation); a new `layout` for the same points morphs to it.
+ */
 const ParticleCloud = forwardRef(function ParticleCloud(
-  { points, colors, filter, pointScale = 1, repel = true, onHover, className },
+  {
+    points,
+    colors,
+    layout,
+    overlay,
+    visibility,
+    focus,
+    insets,
+    pointScale = 1,
+    repel = true,
+    reducedMotion = false,
+    intro = true,
+    onHover,
+    className,
+  },
   ref,
 ) {
   const host = useRef(null)
   const r = useRef(null)
+  const loaded = useRef(null)
   const hoverCb = useRef(onHover)
   hoverCb.current = onHover
 
@@ -17,30 +35,53 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     return () => {
       renderer.dispose()
       r.current = null
+      loaded.current = null
     }
   }, [])
 
+  // Settings that the next data load depends on go first.
+  useEffect(() => r.current?.setReducedMotion(reducedMotion), [reducedMotion])
   useEffect(() => {
-    if (points && colors) r.current?.setPoints(points, colors)
-    // Colours are applied by the next effect when only they change.
+    if (insets) r.current?.setInsets(insets)
+  }, [insets])
+
+  useEffect(() => {
+    const R = r.current
+    if (!R || !points || !layout || !colors) return
+    if (loaded.current !== points) {
+      R.setData(points, colors, layout, { intro })
+      R.setOverlay(overlay)
+      loaded.current = points
+    } else {
+      R.setLayout(layout, overlay)
+    }
+    // overlay/colors/intro are applied by their own effects when they change alone
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [points])
+  }, [points, layout])
 
   useEffect(() => {
-    if (colors) r.current?.setColors(colors)
+    if (colors && loaded.current === points) r.current?.setColors(colors)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [colors])
-
   useEffect(() => {
-    if (filter) r.current?.setFilter(filter)
-  }, [filter, points])
-
+    if (loaded.current === points) r.current?.setOverlay(overlay)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overlay])
+  useEffect(() => {
+    if (visibility && loaded.current === points) r.current?.setVisibility(visibility)
+  }, [visibility, points])
+  useEffect(() => r.current?.setFocus(focus?.slot ?? null, focus?.dim), [focus?.slot, focus?.dim])
   useEffect(() => r.current?.setPointScale(pointScale), [pointScale])
   useEffect(() => r.current?.setRepel(repel), [repel])
+  useEffect(() => {
+    if (insets && loaded.current) r.current?.resetView()
+  }, [insets])
 
   useImperativeHandle(ref, () => ({
-    zoomIn: () => r.current?.zoomBy(1 / 1.5),
-    zoomOut: () => r.current?.zoomBy(1.5),
+    zoomIn: () => r.current?.zoomBy(1 / 1.6),
+    zoomOut: () => r.current?.zoomBy(1.6),
     reset: () => r.current?.resetView(),
+    fitVisible: () => r.current?.fitVisible(),
   }))
 
   return <div ref={host} className={className} />

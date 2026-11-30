@@ -154,6 +154,8 @@ export function buildPoints(rows, mapping) {
     cats,
     categories,
     aspect: mode === 'geo' ? spanX / spanY : 1,
+    // world (normalised) → data: x = wx / sx + cx, y = wy / sy + cy (y is Mercator for geo)
+    transform: { mode, cx, cy, sx, sy },
   }
 }
 

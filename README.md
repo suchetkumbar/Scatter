@@ -18,7 +18,7 @@ value range or category, zoom and pan, and share a read-only link.
 | **Auth** | Email/password (with confirmation and password reset) and Google sign-in via Supabase Auth. `/app/*` routes are protected. |
 | **Upload** | Drag-and-drop or pick a `.csv` / `.json` / `.geojson` file. It is parsed in the browser with PapaParse. Files over **20 MB** or **100,000 rows** are rejected with a clear message before anything is uploaded. |
 | **Column mapping** | Detected columns (with types) and the first rows are shown. Pick X/Y **or** latitude/longitude, plus optional value, label and category. A live mini-preview redraws as you choose. Sensible columns are pre-selected. |
-| **Viewer** | One point per row in `THREE.Points`. Colour by category (8 fixed colour-blind-checked slots, the rest folded into "Other") or by value on a one-hue sequential scale. Cursor push runs as a GPU spring simulation, applied in the vertex shader. Tooltip with the row's fields, value-range filter, category toggle legend (click to toggle, double-click to solo), wheel/pinch zoom, drag to pan, `+` `-` `0` keys. |
+| **Viewer** | One point per row in `THREE.Points`. Four arrangements of the same points, and every point travels between them on the GPU with a staggered morph: **Scatter** (X/Y or a map, with real axes or a lat/lng graticule), **Groups** (a sunflower cluster per category, area = count), **Distribution** (a dot histogram of the value, stacked by category), **Ranked** (a grid sorted by value). Points condense into place on load; filters fade points to ghosts; colour changes crossfade; pointing at a legend entry highlights its group. Cursor push is a GPU spring simulation. Tooltip with the row's fields, value-range filter with live min/median/max, legend with share bars, eased zoom/pan, double-click to zoom, zoom-to-shown, keys `1`–`4`, `+` `-` `0`. Reduced-motion users get instant transitions. |
 | **Dashboard** | Your datasets with open, inline rename, delete (two-step confirm), and a share toggle that creates a read-only link. |
 | **Security** | Row-level security on the table **and** the storage bucket. Owners can read and write only their own datasets. A shared dataset is readable, never writable, by anyone holding its link, and shared datasets cannot be listed or enumerated. |
 | **Sample data** | “Load sample dataset” (dashboard, upload page, landing page) generates a 9,000-row synthetic galaxy survey and runs it through the normal upload flow. |
@@ -134,8 +134,12 @@ src/
     points.js             rows + mapping → typed arrays; colour palettes and scales
     datasets.js           CRUD, storage upload/download, sharing
     sample.js             deterministic synthetic galaxy dataset
+    layouts.js            the four arrangements (pure, unit-tested)
   viz/
-    CloudRenderer.js      three.js renderer: THREE.Points, GPU spring physics, picking grid, zoom/pan
+    CloudRenderer.js      three.js renderer: staggered GPU morphs, crossfades, spring physics, picking, eased camera
+    axes.js               2D overlay: axes, graticule, group labels, histogram and rank axes
+    layoutWorker.js       runs layout maths off the main thread
+    layoutClient.js       worker client with main-thread fallback
     ParticleCloud.jsx     React wrapper
     Explorer.jsx          viewer UI: legend, range filter, tooltip, controls
   pages/                  Landing, Login, ResetPassword, Dashboard, NewDataset, Viewer, SharedView
