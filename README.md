@@ -108,13 +108,13 @@ owner (authenticated)              share-link visitor (anon)
         ▼                                     ▼
   storage.objects  (bucket "datasets", private)
     owners: first folder = auth.uid()   anon: object reads only (no listing),
-                                              only while is_shared_file(path)
+                                              only while private.is_shared_file(path)
 ```
 
 - **Files** are stored at `<owner_id>/<dataset_id>.<csv|json>`. Owner policies on `storage.objects` check that the first path segment equals `auth.uid()`, and a table constraint makes the same check, so a row can't point at someone else's file.
 - **Share tokens** are random UUIDs minted **by the database trigger** when `is_shared` turns on, and cleared when it turns off. Clients can't choose or keep a token, and turning sharing off and on again gives a new link and kills the old one.
-- **Share links** use a session-less Supabase client that sends the token in an `x-share-token` header. The RLS policy compares it with `current_setting('request.headers')`, so a visitor sees exactly one row, and only with the right token. Anonymous users get column-level `SELECT` on non-sensitive columns only (no `owner_id`).
-- **Shared files** are readable through a policy limited by `storage.allow_any_operation(...)` to object downloads, so the bucket can't be listed. `public.is_shared_file(path)` (a narrow `SECURITY DEFINER` check) confirms the file belongs to a currently shared dataset.
+- **Share links** use a session-less Supabase client (always the `anon` role; both share policies apply to `anon` only) that sends the token in an `x-share-token` header. The RLS policy compares it with `current_setting('request.headers')`, so a visitor sees exactly one row, and only with the right token. Anonymous users get column-level `SELECT` on non-sensitive columns only (no `owner_id`).
+- **Shared files** are readable through a policy limited by `storage.allow_any_operation(...)` to object downloads, so the bucket can't be listed. `private.is_shared_file(path)` (a narrow `SECURITY DEFINER` check, kept in a schema the Data API doesn't expose, so it isn't an RPC endpoint) confirms the file belongs to a currently shared dataset.
 - **Owners can't transfer ownership or re-point a file.** The trigger pins `owner_id`, `file_path` and `created_at` on update.
 
 > **Note:** `storage.allow_any_operation` is part of current Supabase Storage. If your
@@ -287,13 +287,15 @@ create policy "owners delete their datasets"
 -- `x-share-token` request header; only the one row whose token matches is
 -- visible, so shared datasets cannot be listed or guessed. There is no
 -- insert/update/delete policy for this path, so it is read-only.
+-- Share links always use a session-less client, so this applies to `anon` only.
 create policy "share link reads a shared dataset"
-  on public.datasets for select to anon, authenticated
+  on public.datasets for select to anon
   using (
     is_shared
     and share_token is not null
+    -- (select current_setting(...)) is evaluated once per query, not per row.
     -- nullif: an unset/reset setting reads as '' and ''::json would raise.
-    and share_token::text = (nullif(current_setting('request.headers', true), '')::json ->> 'x-share-token')
+    and share_token::text = (nullif((select current_setting('request.headers', true)), '')::json ->> 'x-share-token')
   );
 
 -- ───────────────────────────── Storage ─────────────────────────────
@@ -304,7 +306,13 @@ on conflict (id) do update set public = false, file_size_limit = 20971520;
 -- Used by the storage policy below. SECURITY DEFINER so it can see the
 -- datasets row without the share header (Storage does not forward it).
 -- It reveals only whether one exact, unguessable path is currently shared.
-create or replace function public.is_shared_file(p_path text)
+-- It lives in a schema the Data API does not expose, so it is not an RPC endpoint.
+create schema if not exists private;
+revoke all on schema private from public;
+grant usage on schema private to anon;
+drop function if exists public.is_shared_file(text);
+
+create or replace function private.is_shared_file(p_path text)
 returns boolean
 language sql
 stable
@@ -316,8 +324,8 @@ as $$
     where d.file_path = p_path and d.is_shared
   );
 $$;
-revoke all on function public.is_shared_file(text) from public;
-grant execute on function public.is_shared_file(text) to anon, authenticated;
+revoke all on function private.is_shared_file(text) from public;
+grant execute on function private.is_shared_file(text) to anon;
 
 drop policy if exists "owners read their files"   on storage.objects;
 drop policy if exists "owners upload their files" on storage.objects;
@@ -345,10 +353,10 @@ create policy "owners delete their files"
 -- A shared file can be downloaded by exact path, but the bucket can never be
 -- listed through this policy: allow_any_operation limits it to object reads.
 create policy "share link reads a shared file"
-  on storage.objects for select to anon, authenticated
+  on storage.objects for select to anon
   using (
     bucket_id = 'datasets'
     and storage.allow_any_operation(array['object.get_authenticated_info', 'object.get_authenticated'])
-    and public.is_shared_file(name)
+    and private.is_shared_file(name)
   );
 ```
