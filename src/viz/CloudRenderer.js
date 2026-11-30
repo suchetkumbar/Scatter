@@ -66,6 +66,7 @@ const POINT_VERT = /* glsl */ `
   attribute float aOrder;
   attribute float aBend;
   attribute float aSel;
+  attribute float aHeight;    // value 0..1, used as height in 3D
 
   uniform sampler2D tDyn;
   uniform float uUseDyn;
@@ -95,6 +96,10 @@ const POINT_VERT = /* glsl */ `
   uniform vec2  uLensC;
   uniform float uLensR;
   uniform float uLensK;
+  uniform float uLift;        // 0 = flat, 1 = fully lifted into 3D
+  uniform float uHeight;      // world height of the tallest point
+  uniform float uCamDist;
+  uniform float uDepthRange;
 
   varying float vSoft;
   varying vec3  vColor;
@@ -207,10 +212,21 @@ const POINT_VERT = /* glsl */ `
     float speed = length(vel);
     float trail = uTrailSec > 0.0 && vHover < 0.5 ? speed * uTrailSec / max(uWpp, 1e-9) * uDpr : 0.0;
     trail = min(trail, 46.0 * uDpr);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 0.0, 1.0);
+    // 3D lift: taller points finish rising a little later, so the cloud grows.
+    float rise = clamp((uLift - aHeight * 0.3) / 0.7, 0.0, 1.0);
+    rise = rise * rise * (3.0 - 2.0 * rise);
+    vec4 mv = modelViewMatrix * vec4(p, aHeight * uHeight * rise, 1.0);
+    if (uLift > 0.001) {
+      // Depth cue: nearer points slightly larger and brighter, farther ones recede.
+      float rel = clamp((-mv.z - uCamDist) / max(uDepthRange, 1e-6), -1.0, 1.0);
+      size *= 1.0 - 0.3 * rel * uLift;
+      vAlpha = alpha * (1.0 - 0.4 * max(rel, 0.0) * uLift);
+      trail *= 1.0 - uLift;
+    }
+    gl_Position = projectionMatrix * mv;
     gl_PointSize = size + 2.0 * trail + 2.0;
     vColor = col;
-    vAlpha = alpha;
+    if (uLift <= 0.001) vAlpha = alpha;
     vDir = speed > 1e-9 ? normalize(vec2(vel.x, -vel.y)) : vec2(1.0, 0.0);
     vTrail = trail;
     vSize = size;
@@ -369,6 +385,11 @@ export class CloudRenderer {
     this.lasso = null // { pts: [[x, y], ...] }
     this.sel = { amt: 0, target: 0, at: 0, has: false }
     this.pinCard = null
+    // 3D lift: amount animates between 0 and 1; orbit angles apply in proportion.
+    this.lift = { amt: 0, from: 0, to: 0, start: 0 }
+    this.orbit = { tilt: 0.95, yaw: -0.55, vt: 0, vy: 0 }
+    this.pv = new THREE.Matrix4()
+    this.pendingPick = null
     this.repel = true
     this.reduced = false
     this.points = null
@@ -443,6 +464,10 @@ export class CloudRenderer {
         uLensC: { value: new THREE.Vector2() },
         uLensR: { value: 0.1 },
         uLensK: { value: 3.2 },
+        uLift: { value: 0 },
+        uHeight: { value: 1 },
+        uCamDist: { value: 50 },
+        uDepthRange: { value: 2 },
         uLinear: { value: 0 },
         uOpacity: { value: 0.88 },
       },
@@ -513,6 +538,10 @@ export class CloudRenderer {
     geom.setAttribute('aBend', new THREE.BufferAttribute(bend, 1))
     this.bend = bend
     geom.setAttribute('aSel', new THREE.BufferAttribute(new Float32Array(n), 1))
+    const heights = new Float32Array(n)
+    for (let i = 0; i < n; i++) heights[i] = points.values[i] >= 0 ? points.values[i] : 0
+    geom.setAttribute('aHeight', new THREE.BufferAttribute(heights, 1))
+    this.heights = heights
     this.selected = new Uint8Array(n)
     this.sel = { amt: 0, target: 0, at: 0, has: false }
     this.unpin()
@@ -538,6 +567,7 @@ export class CloudRenderer {
     this._initPhysics(side)
     this._buildGrid()
     this.bounds = layout.bounds
+    this._buildFloor()
     this.fit(layout.bounds, { animate: false })
     this.basePointSize = n > 50000 ? 2 : n > 15000 ? 2.5 : n > 3000 ? 3.2 : 4.2
   }
@@ -576,6 +606,7 @@ export class CloudRenderer {
     this.prevOverlay = this.reduced ? null : this.overlay
     this.overlay = overlay || null
     this.bounds = layout.bounds
+    this._buildFloor()
     this.fit(layout.bounds)
   }
 
@@ -684,6 +715,7 @@ export class CloudRenderer {
     this.pinned = { i, neighbors, at: performance.now() }
     this.material.uniforms.uPin.value = i
     this._setHover(-1)
+    if (this.lifted) return this.onPin(i)
     // Frame the point with its neighbours, never zooming out from where we are.
     const x = this.target[i * 2]
     const y = this.target[i * 2 + 1]
@@ -953,7 +985,7 @@ export class CloudRenderer {
     m.lastPx = m.px
     m.lastPy = m.py
     const active =
-      m.inside && !this.dragging && this.repel && !this.reduced && !this.morphing && this.lens.amt < 0.01 && !this.lasso
+      m.inside && !this.dragging && this.repel && !this.reduced && !this.morphing && this.lens.amt < 0.01 && !this.lasso && !this.lifted
     const target = active ? Math.min(1, moved / 6) : 0
     m.speed += (target - m.speed) * (target > m.speed ? 0.5 : 0.12)
     const radius = REPEL_RADIUS_PX * wpp
@@ -996,6 +1028,7 @@ export class CloudRenderer {
 
   _pick(px, py) {
     if (!this.points || !this.grid || this.morphing) return -1
+    if (this.lift.amt > 0.01) return this.lift.amt > 0.99 ? this._pick3D(px, py) : -1
     const [wx, wy] = this._toWorld(px, py)
     if (this.lens.amt > 0.01) return this._pickLens(wx, wy)
     const r = PICK_RADIUS_PX * this._worldPerPixel()
@@ -1074,19 +1107,130 @@ export class CloudRenderer {
     return [(wx - v.cx) / wpp + this.width / 2, this.height / 2 - (wy - v.cy) / wpp]
   }
 
+  /**
+   * Places the camera. Flat: straight down at (cx, cy). Lifted: tilted and turned
+   * around the same point by the orbit angles, scaled by the lift amount, so the
+   * flat view is exactly the zero-lift case.
+   */
   _applyView() {
     const { cx, cy, half } = this.view
+    const cz = this.view.cz || 0
     const aspect = this.width / Math.max(1, this.height)
     const cam = this.camera
-    cam.left = cx - half * aspect
-    cam.right = cx + half * aspect
-    cam.top = cy + half
-    cam.bottom = cy - half
+    const L = this.lift.amt
+    const tilt = this.orbit.tilt * L
+    const yaw = this.orbit.yaw * L
+    const D = 50
+    const st = Math.sin(tilt), ct = Math.cos(tilt), sy = Math.sin(yaw), cw = Math.cos(yaw)
+    cam.position.set(cx + st * D * sy, cy - st * D * cw, cz + ct * D)
+    cam.up.set(-ct * sy, ct * cw, st)
+    cam.lookAt(cx, cy, cz)
+    cam.left = -half * aspect
+    cam.right = half * aspect
+    cam.top = half
+    cam.bottom = -half
+    cam.near = 0.1
+    cam.far = 1000
     cam.updateProjectionMatrix()
+    cam.updateMatrixWorld()
+    this.pv.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse)
+    this.material.uniforms.uCamDist.value = D
+  }
+
+  /** Screen position (CSS px) of a world point, through the current camera. */
+  _project(x, y, z = 0) {
+    const e = this.pv.elements
+    const X = e[0] * x + e[4] * y + e[8] * z + e[12]
+    const Y = e[1] * x + e[5] * y + e[9] * z + e[13]
+    const W = e[3] * x + e[7] * y + e[11] * z + e[15] || 1
+    return [((X / W) * 0.5 + 0.5) * this.width, (1 - ((Y / W) * 0.5 + 0.5)) * this.height]
+  }
+
+  /** Screen position of point i as drawn (including its 3D height). */
+  _projectPoint(i) {
+    const z = this.lift.amt > 0 ? this.heights[i] * this.material.uniforms.uHeight.value * this.lift.amt : 0
+    return this._project(this.target[i * 2], this.target[i * 2 + 1], z)
+  }
+
+  get lifted() {
+    return this.lift.amt > 0.01 || this.lift.to > 0
+  }
+
+  /** Lifts points into 3D by value (or flattens them back). */
+  setLift(on) {
+    if (!this.points) return
+    const to = on ? 1 : 0
+    if (this.lift.to === to) return
+    this.lift = { amt: this.lift.amt, from: this.lift.amt, to, start: performance.now() }
+    if (on) {
+      this.orbit = { tilt: 0.95, yaw: -0.55, vt: 0, vy: 0 }
+      this.tool = 'pan'
+      this.lasso = null
+      this.lens.locked = false
+      const b = this.bounds
+      this.material.uniforms.uHeight.value = 0.7 * Math.max(b.maxX - b.minX, b.maxY - b.minY)
+      this.material.uniforms.uDepthRange.value = Math.max(b.maxX - b.minX, b.maxY - b.minY)
+    }
+    this._setHover(-1)
+    if (this.reduced) {
+      this.lift.amt = to
+      this._applyView()
+    }
+    this.fit(this.bounds)
+  }
+
+  /** A faint floor grid and a height axis, shown only while lifted. */
+  _buildFloor() {
+    if (this.floor) {
+      this.scene.remove(this.floor)
+      this.floor.geometry.dispose()
+      this.floor.material.dispose()
+    }
+    const b = this.bounds
+    const pts = []
+    const N = 10
+    for (let k = 0; k <= N; k++) {
+      const x = b.minX + ((b.maxX - b.minX) * k) / N
+      const y = b.minY + ((b.maxY - b.minY) * k) / N
+      pts.push(x, b.minY, 0, x, b.maxY, 0, b.minX, y, 0, b.maxX, y, 0)
+    }
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3))
+    const m = new THREE.LineBasicMaterial({ color: 0x8a93a8, transparent: true, opacity: 0, depthTest: false })
+    this.floor = new THREE.LineSegments(g, m)
+    this.floor.renderOrder = -1
+    this.floor.visible = false
+    this.scene.add(this.floor)
+  }
+
+  /** 3D picking: the nearest shown point to the pointer on screen. */
+  _pick3D(px, py) {
+    const n = this.points.count
+    const H = this.material.uniforms.uHeight.value * this.lift.amt
+    const e = this.pv.elements
+    const W = this.width
+    const Hh = this.height
+    let best = -1
+    let bestD = PICK_RADIUS_PX * PICK_RADIUS_PX
+    for (let i = 0; i < n; i++) {
+      if (!this.visible[i]) continue
+      const x = this.target[i * 2]
+      const y = this.target[i * 2 + 1]
+      const z = this.heights[i] * H
+      const sx = ((e[0] * x + e[4] * y + e[8] * z + e[12]) * 0.5 + 0.5) * W
+      const sy = (1 - ((e[1] * x + e[5] * y + e[9] * z + e[13]) * 0.5 + 0.5)) * Hh
+      const d = (sx - px) ** 2 + (sy - py) ** 2
+      if (d < bestD) {
+        bestD = d
+        best = i
+      }
+    }
+    return best
   }
 
   /** Frames a world-space box inside the area not covered by panels. */
   fit(b = this.bounds, { animate = true } = {}) {
+    if (this.lift.to > 0) return this._fit3D(b, { animate })
     const { top, right, bottom, left } = this.insets
     const w = Math.max(60, this.width - left - right)
     const h = Math.max(60, this.height - top - bottom)
@@ -1100,8 +1244,49 @@ export class CloudRenderer {
     this.flyTo({ cx, cy, half }, { animate })
   }
 
+  /**
+   * Frames the lifted cloud: projects the 3D box (footprint × height) through the
+   * orbit's orientation, then centres and scales that projection in the free area.
+   */
+  _fit3D(b, { animate = true } = {}) {
+    const { top, right: rIn, bottom, left } = this.insets
+    const w = Math.max(60, this.width - left - rIn)
+    const h = Math.max(60, this.height - top - bottom)
+    const t = this.orbit.tilt
+    const y = this.orbit.yaw
+    const st = Math.sin(t), ct = Math.cos(t), sy = Math.sin(y), cw = Math.cos(y)
+    const R = [cw, sy, 0]
+    const U = [-ct * sy, ct * cw, st]
+    const H = this.material.uniforms.uHeight.value
+    const C = [(b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2, H / 2]
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+    for (const px of [b.minX, b.maxX])
+      for (const py of [b.minY, b.maxY])
+        for (const pz of [0, H]) {
+          const d = [px - C[0], py - C[1], pz - C[2]]
+          const sx = d[0] * R[0] + d[1] * R[1] + d[2] * R[2]
+          const syy = d[0] * U[0] + d[1] * U[1] + d[2] * U[2]
+          x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, syy); y1 = Math.max(y1, syy)
+        }
+    const scale = Math.min(w / Math.max(1e-6, x1 - x0), h / Math.max(1e-6, y1 - y0)) * 0.9
+    const half = this.height / (2 * scale)
+    const mx = (x0 + x1) / 2 - (left - rIn) / 2 / scale
+    const my = (y0 + y1) / 2 + (top - bottom) / 2 / scale
+    this.fitHalf = half
+    this.flyTo(
+      {
+        cx: C[0] + R[0] * mx + U[0] * my,
+        cy: C[1] + R[1] * mx + U[1] * my,
+        cz: C[2] + R[2] * mx + U[2] * my,
+        half,
+      },
+      { animate },
+    )
+  }
+
   /** Moves the camera to a view: instantly, or along the smooth zoom path. */
   flyTo(target, { animate = true } = {}) {
+    target = { cz: 0, ...target }
     this.viewTarget = { ...target }
     if (!animate || this.reduced || !this.width) {
       this.flight = null
@@ -1111,7 +1296,7 @@ export class CloudRenderer {
     }
     const v = this.view
     const path = zoomPath([v.cx, v.cy, v.half], [target.cx, target.cy, target.half])
-    this.flight = { path, start: performance.now(), target: { ...target } }
+    this.flight = { path, start: performance.now(), target: { ...target }, cz0: v.cz || 0 }
   }
 
   resetView() {
@@ -1141,11 +1326,12 @@ export class CloudRenderer {
       this.viewTarget = { ...this.view }
     }
     const t = this.viewTarget
-    const [wx, wy] = this._toWorld(px, py, t)
+    // In 3D, zoom about the centre of the view (screen-to-floor mapping doesn't apply).
+    const [wx, wy] = this.lifted ? [t.cx, t.cy] : this._toWorld(px, py, t)
     const fit = this.fitHalf || 1
     const next = Math.min(fit * 3, Math.max(fit / 400, t.half * factor))
     const k = next / t.half
-    this.viewTarget = { cx: wx + (t.cx - wx) * k, cy: wy + (t.cy - wy) * k, half: next }
+    this.viewTarget = { cx: wx + (t.cx - wx) * k, cy: wy + (t.cy - wy) * k, half: next, cz: t.cz || 0 }
     if (this.reduced) {
       this.view = { ...this.viewTarget }
       this._applyView()
@@ -1158,7 +1344,7 @@ export class CloudRenderer {
       const t = Math.min(1, (performance.now() - f.start) / f.path.ms)
       const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
       const [cx, cy, half] = t >= 1 ? [f.target.cx, f.target.cy, f.target.half] : f.path.at(e)
-      this.view = { cx, cy, half }
+      this.view = { cx, cy, half, cz: f.cz0 + (f.target.cz - f.cz0) * e }
       this._applyView()
       if (t >= 1) this.flight = null
       return
@@ -1177,6 +1363,7 @@ export class CloudRenderer {
     v.half = v.half * Math.exp(dHalf * k)
     v.cx += (t.cx - v.cx) * k
     v.cy += (t.cy - v.cy) * k
+    v.cz = (v.cz || 0) + ((t.cz || 0) - (v.cz || 0)) * k
     this._applyView()
   }
 
@@ -1246,17 +1433,28 @@ export class CloudRenderer {
             this._applyView()
           }
           pinch = dist
+        } else if (this.dragging && this.lifted) {
+          // Orbit: drag turns and tilts the lifted cloud; release keeps the spin going.
+          const o = this.orbit
+          o.vy = -(x - prev[0]) * 0.008
+          o.vt = -(y - prev[1]) * 0.006
+          o.yaw += o.vy
+          o.tilt = Math.min(1.35, Math.max(0.12, o.tilt + o.vt))
+          this._applyView()
         } else if (this.dragging) panBy(x - prev[0], y - prev[1])
       }
       this.mouse.inside = true
       this.mouse.px = x
       this.mouse.py = y
-      if (!this.dragging) this._setHover(this._pick(x, y))
+      if (!this.dragging) {
+        if (this.lift.amt > 0.01) this.pendingPick = [x, y]
+        else this._setHover(this._pick(x, y))
+      }
     }
     this._onDown = (e) => {
       el.setPointerCapture(e.pointerId)
       const p = local(e)
-      if (this.tool === 'lasso' && pointers.size === 0) {
+      if (this.tool === 'lasso' && pointers.size === 0 && !this.lifted) {
         this.lasso = { pts: [p] }
         this._setHover(-1)
         pointers.set(e.pointerId, p)
@@ -1302,6 +1500,7 @@ export class CloudRenderer {
       this.zoomBy(Math.exp(dy * 0.0016), x, y)
     }
     this._onDbl = (e) => {
+      if (this.lifted) return
       const [x, y] = local(e)
       this.zoomBy(1 / 2.5, x, y)
     }
@@ -1315,7 +1514,7 @@ export class CloudRenderer {
     this._onKey = (e) => {
       if (e.key !== 'Shift') return
       if (e.target.closest?.('input, textarea, select, [contenteditable]')) return
-      this.lens.on = e.type === 'keydown'
+      this.lens.on = e.type === 'keydown' && !this.lifted
     }
     window.addEventListener('keydown', this._onKey)
     window.addEventListener('keyup', this._onKey)
@@ -1330,6 +1529,7 @@ export class CloudRenderer {
     const a = this.anim
     const u = this.material.uniforms
     this._stepCamera(dt)
+    this._stepLift(dt)
 
     if (this.cloud) {
       if (a.morph < 1) {
@@ -1403,14 +1603,47 @@ export class CloudRenderer {
     this._drawOverlay()
   }
 
+  _stepLift(dt) {
+    const l = this.lift
+    let changed = false
+    if (l.amt !== l.to) {
+      const t = this.reduced ? 1 : Math.min(1, (performance.now() - l.start) / 1300)
+      const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
+      l.amt = t >= 1 ? l.to : l.from + (l.to - l.from) * e
+      changed = true
+    }
+    const o = this.orbit
+    if (l.amt > 0 && !this.dragging && (Math.abs(o.vy) > 1e-5 || Math.abs(o.vt) > 1e-5) && !this.reduced) {
+      const k = Math.exp(-dt * 3)
+      o.vy *= k
+      o.vt *= k
+      o.yaw += o.vy
+      o.tilt = Math.min(1.35, Math.max(0.12, o.tilt + o.vt))
+      changed = true
+    }
+    const u = this.material.uniforms
+    u.uLift.value = l.amt
+    if (this.floor) {
+      this.floor.visible = l.amt > 0.01
+      this.floor.material.opacity = 0.35 * l.amt
+    }
+    if (changed) this._applyView()
+    if (this.pendingPick && l.amt > 0.99 && !this.morphing) {
+      const [x, y] = this.pendingPick
+      this.pendingPick = null
+      this._setHover(this._pick3D(x, y))
+    }
+  }
+
   _drawOverlay() {
     const ctx = this.ctx
     const dpr = this.renderer.getPixelRatio()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, this.width, this.height)
     if (!this.cloud) return
-    this._drawLayoutOverlay(ctx)
+    if (this.lift.amt < 0.99) this._drawLayoutOverlay(ctx, 1 - this.lift.amt)
     ctx.globalAlpha = 1
+    if (this.lift.amt > 0.5) this._drawHeightAxis(ctx, (this.lift.amt - 0.5) * 2)
     this._drawExploration(ctx)
   }
 
@@ -1429,13 +1662,13 @@ export class CloudRenderer {
     if (this.pinned) {
       const { i, neighbors, at } = this.pinned
       const age = (now - at) / 1000
-      const [px, py] = this._toScreen(this.target[i * 2], this.target[i * 2 + 1])
+      const [px, py] = this._projectPoint(i)
       // Neighbour lines draw outward one after another.
       neighbors.forEach((j, k) => {
         const t = this.reduced ? 1 : Math.min(1, Math.max(0, (age - 0.25 - k * 0.07) / 0.45))
         if (t <= 0) return
         const e = 1 - Math.pow(1 - t, 3)
-        const [qx, qy] = this._toScreen(this.target[j * 2], this.target[j * 2 + 1])
+        const [qx, qy] = this._projectPoint(j)
         ctx.strokeStyle = 'rgba(232, 236, 243, 0.5)'
         ctx.lineWidth = 1
         ctx.beginPath()
@@ -1498,7 +1731,39 @@ export class CloudRenderer {
     el.style.visibility = px < -20 || py < -20 || px > this.width + 20 || py > this.height + 20 ? 'hidden' : 'visible'
   }
 
-  _drawLayoutOverlay(ctx) {
+  /** In 3D: a vertical line at the floor's corner, labelled with the value range. */
+  _drawHeightAxis(ctx, alpha) {
+    const b = this.bounds
+    const H = this.material.uniforms.uHeight.value * this.lift.amt
+    const [x0, y0] = this._project(b.minX, b.minY, 0)
+    const [x1, y1] = this._project(b.minX, b.minY, H)
+    ctx.globalAlpha = alpha
+    ctx.strokeStyle = 'rgba(232, 236, 243, 0.55)'
+    ctx.lineWidth = 1.2
+    ctx.beginPath()
+    ctx.moveTo(x0, y0)
+    ctx.lineTo(x1, y1)
+    ctx.stroke()
+    const label = this.heightLabel
+    if (label) {
+      ctx.font = '600 12px "IBM Plex Sans", system-ui, sans-serif'
+      ctx.fillStyle = '#e8ecf3'
+      ctx.textAlign = 'center'
+      ctx.fillText(label.name, x1, y1 - 22)
+      ctx.font = '400 11px "IBM Plex Sans", system-ui, sans-serif'
+      ctx.fillStyle = '#8a93a8'
+      ctx.fillText(label.max, x1, y1 - 8)
+      ctx.fillText(label.min, x0, y0 + 16)
+    }
+    ctx.globalAlpha = 1
+  }
+
+  /** Labels for the height axis: { name, min, max } as display strings. */
+  setHeightLabel(label) {
+    this.heightLabel = label
+  }
+
+  _drawLayoutOverlay(ctx, fade = 1) {
     const p = this.anim.morph
     const intro = this.material.uniforms.uIntro.value > 0.5
     let draw = this.overlay
@@ -1509,6 +1774,7 @@ export class CloudRenderer {
         alpha = 1 - p * 2
       } else alpha = intro ? Math.max(0, p * 2 - 1) : Math.max(0, p * 2 - 1)
     }
+    alpha *= fade
     if (!draw || alpha <= 0) return
     draw(ctx, {
       W: this.width,
@@ -1545,6 +1811,8 @@ export class CloudRenderer {
     window.removeEventListener('keydown', this._onKey)
     window.removeEventListener('keyup', this._onKey)
     this._disposeCloud()
+    this.floor?.geometry.dispose()
+    this.floor?.material.dispose()
     this.composer?.dispose()
     this.material.dispose()
     this.renderer.dispose()

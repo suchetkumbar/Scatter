@@ -117,6 +117,7 @@ export default function Explorer({
   const [glow, setGlow] = useState(true)
   const [tool, setTool] = useState('pan')
   const [lensLocked, setLensLocked] = useState(false)
+  const [lifted, setLifted] = useState(false)
   const [pinned, setPinned] = useState(-1)
   const [selection, setSelection] = useState(null) // { sel: Uint8Array, count }
   const pinCard = useRef(null)
@@ -128,6 +129,25 @@ export default function Explorer({
     setHover(null)
     setPinned(-1)
     setSelection(null)
+    setLifted(false)
+  }, [points])
+
+  const heightLabel = useMemo(
+    () =>
+      points.valueRange
+        ? { name: mapping.value, min: formatNumber(points.valueRange[0]), max: formatNumber(points.valueRange[1]) }
+        : null,
+    [points, mapping.value],
+  )
+  const toggleLift = useCallback(() => {
+    if (!points.valueRange) return
+    setLifted((v) => {
+      if (!v) {
+        setTool('pan')
+        setLensLocked(false)
+      }
+      return !v
+    })
   }, [points])
 
   const onPin = useCallback((i) => setPinned(i), [])
@@ -226,7 +246,8 @@ export default function Explorer({
         cloud.current?.clearSelection()
         return
       }
-      if (e.key === 'l' || e.key === 'L') return setTool((t) => (t === 'lasso' ? 'pan' : 'lasso'))
+      if (e.key === 'd' || e.key === 'D') return toggleLift()
+      if (e.key === 'l' || e.key === 'L') return !lifted && setTool((t) => (t === 'lasso' ? 'pan' : 'lasso'))
       if (e.key === '+' || e.key === '=') cloud.current?.zoomIn()
       else if (e.key === '-' || e.key === '_') cloud.current?.zoomOut()
       else if (e.key === '0') cloud.current?.reset()
@@ -238,7 +259,7 @@ export default function Explorer({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [compact, layouts, switchTo, sequences.length])
+  }, [compact, layouts, switchTo, sequences.length, toggleLift, lifted])
 
   const toggleCat = (slot, solo) =>
     setCatMask((m) => {
@@ -274,6 +295,8 @@ export default function Explorer({
         glow={glow}
         tool={tool}
         lensLocked={lensLocked}
+        lift={lifted}
+        heightLabel={heightLabel}
         pinCard={pinCard}
         onPin={onPin}
         onSelect={onSelect}
@@ -501,9 +524,19 @@ export default function Explorer({
                 {l.label}
               </button>
             ))}
+            <span className="seg-divider" aria-hidden />
+            <button
+              className={lifted ? 'on' : ''}
+              aria-pressed={lifted}
+              disabled={!points.valueRange}
+              title={points.valueRange ? `Lift into 3D by ${mapping.value} (key D)` : 'Needs a value column'}
+              onClick={toggleLift}
+            >
+              <LiftIcon />
+              3D
+            </button>
             {sequences.length > 0 && (
               <>
-                <span className="seg-divider" aria-hidden />
                 <button title={`Replay by ${sequences[0].name} (key R)`} onClick={() => setReplaying(true)}>
                   <ReplayIcon />
                   Replay
@@ -533,6 +566,7 @@ export default function Explorer({
           <button
             className={tool === 'lasso' ? 'on' : ''}
             aria-pressed={tool === 'lasso'}
+            disabled={lifted}
             onClick={() => setTool((t) => (t === 'lasso' ? 'pan' : 'lasso'))}
             aria-label="Lasso select"
             title="Lasso select (L). Draw around points to select them"
@@ -542,6 +576,7 @@ export default function Explorer({
           <button
             className={lensLocked ? 'on' : ''}
             aria-pressed={lensLocked}
+            disabled={lifted}
             onClick={() => setLensLocked((v) => !v)}
             aria-label="Magnifier"
             title="Magnifier. Or hold Shift while pointing"
@@ -553,6 +588,11 @@ export default function Explorer({
 
       {!compact && tool === 'lasso' && (
         <p className="tool-hint">Draw around points to select them. Press Esc to finish.</p>
+      )}
+      {!compact && lifted && (
+        <p className="tool-hint">
+          Height shows {mapping.value}. Drag to turn the cloud; scroll to zoom.
+        </p>
       )}
 
       {!compact && (
@@ -617,6 +657,13 @@ const ReplayIcon = () => (
     <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" strokeLinecap="round" />
     <path d="M2 2.5v3h3" strokeLinecap="round" strokeLinejoin="round" />
     <path d="M7 5.8v4.4L10.4 8Z" fill="currentColor" stroke="none" />
+  </svg>
+)
+
+const LiftIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
+    <path d="M8 1.8 13.6 5v6.2L8 14.4 2.4 11.2V5Z" strokeLinejoin="round" />
+    <path d="M2.4 5 8 8.2 13.6 5M8 8.2v6.2" strokeLinejoin="round" />
   </svg>
 )
 

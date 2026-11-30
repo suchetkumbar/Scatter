@@ -23,6 +23,8 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     vignette = true,
     tool = 'pan',
     lensLocked = false,
+    lift = false,
+    heightLabel = null,
     pinCard,
     onHover,
     onPin,
@@ -94,6 +96,10 @@ const ParticleCloud = forwardRef(function ParticleCloud(
   useEffect(() => r.current?.setGlow(glow), [glow])
   useEffect(() => r.current?.setTool(tool), [tool])
   useEffect(() => r.current?.setLensLocked(lensLocked), [lensLocked])
+  useEffect(() => r.current?.setHeightLabel(heightLabel), [heightLabel])
+  useEffect(() => {
+    if (loaded.current === points) r.current?.setLift(lift)
+  }, [lift, points])
   useEffect(() => r.current?.setPinCard(pinCard?.current ?? null), [pinCard])
   useEffect(() => {
     if (insets && loaded.current) r.current?.resetView()
