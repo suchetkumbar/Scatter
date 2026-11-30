@@ -18,6 +18,9 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     repel = true,
     reducedMotion = false,
     intro = true,
+    glow = true,
+    quality = 'auto',
+    vignette = true,
     onHover,
     className,
   },
@@ -30,7 +33,7 @@ const ParticleCloud = forwardRef(function ParticleCloud(
   hoverCb.current = onHover
 
   useEffect(() => {
-    const renderer = new CloudRenderer(host.current, { onHover: (h) => hoverCb.current?.(h) })
+    const renderer = new CloudRenderer(host.current, { onHover: (h) => hoverCb.current?.(h), quality, vignette })
     r.current = renderer
     return () => {
       renderer.dispose()
@@ -73,6 +76,7 @@ const ParticleCloud = forwardRef(function ParticleCloud(
   useEffect(() => r.current?.setFocus(focus?.slot ?? null, focus?.dim), [focus?.slot, focus?.dim])
   useEffect(() => r.current?.setPointScale(pointScale), [pointScale])
   useEffect(() => r.current?.setRepel(repel), [repel])
+  useEffect(() => r.current?.setGlow(glow), [glow])
   useEffect(() => {
     if (insets && loaded.current) r.current?.resetView()
   }, [insets])

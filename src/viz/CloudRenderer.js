@@ -1,5 +1,10 @@
 import * as THREE from 'three'
 import { GPUComputationRenderer } from 'three/examples/jsm/misc/GPUComputationRenderer.js'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 
 /*
  * Renders the particle cloud with THREE.Points and animates everything that
@@ -80,7 +85,10 @@ const POINT_VERT = /* glsl */ `
   uniform float uTrailSec;    // shutter time for motion trails (0 = off)
   uniform float uWpp;         // world units per CSS pixel
   uniform float uDpr;
+  uniform float uSpread;      // >1 when zoomed out on dense data: dots soften into a density glow
+  uniform float uLinear;      // 1 in the glow pipeline (colours are blended in linear light)
 
+  varying float vSoft;
   varying vec3  vColor;
   varying float vAlpha;
   varying float vHover;
@@ -158,6 +166,14 @@ const POINT_VERT = /* glsl */ `
       gl_PointSize = 0.0;
       return;
     }
+    // Overview: soften and widen each dot when zoomed out on dense data.
+    vSoft = clamp((uSpread - 1.0) / 1.6, 0.0, 1.0);
+    if (vHover < 0.5) {
+      size *= uSpread;
+      alpha /= 1.0 + 1.4 * vSoft;
+    }
+    if (uLinear > 0.5) col = pow(col, vec3(2.2));
+
     // Motion trail: distance travelled during the shutter time, in device pixels.
     float speed = length(vel);
     float trail = uTrailSec > 0.0 && vHover < 0.5 ? speed * uTrailSec / max(uWpp, 1e-9) * uDpr : 0.0;
@@ -181,6 +197,7 @@ const POINT_FRAG = /* glsl */ `
   varying vec2  vDir;
   varying float vTrail;
   varying float vSize;
+  varying float vSoft;
 
   void main() {
     // Sprite-local position in device pixels (y down), centred on the point.
@@ -202,12 +219,61 @@ const POINT_FRAG = /* glsl */ `
     float d = length(q + vDir * vTrail * h);
     if (d > rad + 1.0) discard;
     // Crisp edge with a one-pixel anti-aliased rim; the tail fades out behind.
+    // In overview the profile blends toward a soft gaussian.
     float edge = 1.0 - smoothstep(rad - 1.0, rad + 1.0, d);
+    edge = mix(edge, exp(-3.2 * (d * d) / max(rad * rad, 1e-4)), vSoft);
     float a = edge * pow(1.0 - h, 1.6) * vAlpha * uOpacity;
     if (a < 0.003) discard;
     gl_FragColor = vec4(vColor, a);
   }
 `
+
+// Hue-preserving tone map with a soft knee: below the knee a pixel keeps exactly
+// the colour of its points; above it, extra overlap compresses smoothly toward
+// full brightness without changing hue. Very dense cores warm slightly to white.
+const TONEMAP_SHADER = {
+  uniforms: { tDiffuse: { value: null }, uKnee: { value: 0.55 } },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uKnee;
+    varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float lum = max(max(c.r, c.g), c.b);
+      if (lum < 1e-5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+      float k = uKnee;
+      float m = lum < k ? lum : k + (1.0 - k) * (1.0 - exp(-(lum - k) / (1.0 - k)));
+      vec3 col = c * (m / lum);
+      col = mix(col, vec3(m), smoothstep(1.3, 5.0, lum) * 0.3);
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+}
+
+// Adds the chamber background (a soft vignette) under the lit points.
+const BACKGROUND_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uCenter: { value: new THREE.Color('#141a25') },
+    uEdge: { value: new THREE.Color('#0f131b') },
+    uAspect: { value: 1 },
+    uVignette: { value: 1 },
+  },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform vec3 uCenter;
+    uniform vec3 uEdge;
+    uniform float uAspect;
+    uniform float uVignette;
+    varying vec2 vUv;
+    void main() {
+      vec2 q = (vUv - vec2(0.55, 0.55)) * vec2(uAspect, 1.0);
+      float t = smoothstep(0.0, 0.9, length(q) / 1.1) * uVignette + (1.0 - uVignette);
+      vec3 bg = mix(uCenter, uEdge, t);
+      gl_FragColor = vec4(bg + texture2D(tDiffuse, vUv).rgb, 1.0);
+    }`,
+}
 
 const REPEL_RADIUS_PX = 80
 const PICK_RADIUS_PX = 10
@@ -262,7 +328,7 @@ function zoomPath(p0, p1, rho = 1.35) {
 const smooth = (t) => t * t * (3 - 2 * t)
 
 export class CloudRenderer {
-  constructor(container, { onHover, onMorphEnd } = {}) {
+  constructor(container, { onHover, onMorphEnd, quality = 'auto', vignette = true } = {}) {
     this.container = container
     this.onHover = onHover || (() => {})
     this.onMorphEnd = onMorphEnd || (() => {})
@@ -281,6 +347,13 @@ export class CloudRenderer {
     this.overlay = null
     this.prevOverlay = null
     this.replay = { order: null, p: -1, playing: false, duration: 9000, onProgress: null }
+    // Rendering quality: 'high' = glow + bloom, 'low' = flat alpha blending.
+    // 'auto' starts high and steps down if frames run slow on this device.
+    this.quality = quality
+    this.glowWanted = true
+    this.bloomOn = quality !== 'low'
+    this.vignette = vignette
+    this.frameTimes = []
 
     const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'high-performance' })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
@@ -325,10 +398,14 @@ export class CloudRenderer {
         uTrailSec: { value: TRAIL_SEC },
         uWpp: { value: 0.01 },
         uDpr: { value: 1 },
+        uSpread: { value: 1 },
+        uLinear: { value: 0 },
         uOpacity: { value: 0.88 },
       },
     })
 
+    this._buildComposer()
+    this._applyPipeline()
     this._bind()
     this.resize()
     this._ro = new ResizeObserver(() => this.resize())
@@ -495,6 +572,65 @@ export class CloudRenderer {
     u.uFocusDim.value = dim
     this.anim.focusTarget = 1
     if (changed) this.anim.focusAt = performance.now()
+  }
+
+  /** The glow pipeline: additive light, tone map, bloom, background. */
+  _buildComposer() {
+    try {
+      const composer = new EffectComposer(this.renderer)
+      composer.addPass(new RenderPass(this.scene, this.camera))
+      this.tonemapPass = new ShaderPass(TONEMAP_SHADER)
+      composer.addPass(this.tonemapPass)
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.32, 0.4, 0.72)
+      composer.addPass(this.bloomPass)
+      this.bgPass = new ShaderPass(BACKGROUND_SHADER)
+      this.bgPass.uniforms.uVignette.value = this.vignette ? 1 : 0
+      composer.addPass(this.bgPass)
+      composer.addPass(new OutputPass())
+      this.composer = composer
+    } catch (e) {
+      console.warn('[Scatter] Glow rendering is unavailable:', e.message)
+      this.composer = null
+    }
+  }
+
+  get glowOn() {
+    return Boolean(this.composer) && this.glowWanted && this.quality !== 'low'
+  }
+
+  _applyPipeline() {
+    const glow = this.glowOn
+    this.material.blending = glow ? THREE.AdditiveBlending : THREE.NormalBlending
+    this.material.uniforms.uLinear.value = glow ? 1 : 0
+    this.material.uniforms.uOpacity.value = glow ? this.exposure || 0.9 : 0.88
+    this.material.needsUpdate = true
+    if (this.bloomPass) this.bloomPass.enabled = this.bloomOn
+    // The glow pipeline paints its own background; the flat one shows the page's.
+    this.renderer.setClearColor(0x000000, 0)
+  }
+
+  /** User toggle: glow where points overlap (on) or flat alpha blending (off). */
+  setGlow(on) {
+    this.glowWanted = on
+    this._applyPipeline()
+  }
+
+  /** Steps quality down when this device can't keep up (auto mode only). */
+  _governQuality(dt) {
+    if (this.quality !== 'auto' || !this.glowOn) return
+    this.frameTimes.push(dt * 1000)
+    if (this.frameTimes.length < 40) return
+    const sorted = [...this.frameTimes].sort((a, b) => a - b)
+    const median = sorted[sorted.length >> 1]
+    this.frameTimes = []
+    if (this.bloomOn && median > 24) {
+      this.bloomOn = false
+      this._applyPipeline()
+    } else if (!this.bloomOn && median > 34) {
+      this.quality = 'low'
+      this._applyPipeline()
+      this.onQualityChange?.('low')
+    }
   }
 
   setPointScale(s) {
@@ -825,6 +961,11 @@ export class CloudRenderer {
     this.width = w
     this.height = h
     this.renderer.setSize(w, h, false)
+    if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio())
+      this.composer.setSize(w, h)
+      this.bgPass.uniforms.uAspect.value = w / Math.max(1, h)
+    }
     this.renderer.domElement.style.width = w + 'px'
     this.renderer.domElement.style.height = h + 'px'
     const dpr = this.renderer.getPixelRatio()
@@ -969,9 +1110,27 @@ export class CloudRenderer {
       const zoom = (this.fitHalf || 1) / this.view.half
       const dpr = this.renderer.getPixelRatio()
       u.uSize.value = this.basePointSize * this.pointScale * Math.min(4, Math.max(0.7, Math.pow(zoom, 0.45))) * dpr
+      // Overview: the further out and the denser the data, the softer the dots.
+      const dense = Math.min(1, Math.max(0.3, this.points.count / 8000))
+      const overview = this.glowOn ? Math.min(1, Math.max(0, (1.25 - zoom) / 0.75)) * dense : 0
+      u.uSpread.value = 1 + 1.6 * overview
+      // Auto-exposure: how much of the plot the dots would cover if spread evenly.
+      // Crowded views lower each point's intensity so density reads as graded glow.
+      if (this.glowOn) {
+        const wpp = this._worldPerPixel()
+        const b = this.bounds
+        const areaPx = Math.max(1, ((b.maxX - b.minX) / wpp) * ((b.maxY - b.minY) / wpp)) * dpr * dpr
+        const r = (u.uSize.value * u.uSpread.value) / 2
+        const coverage = (this.points.count * Math.PI * r * r) / areaPx
+        const target = Math.min(0.9, Math.max(0.2, 0.9 / Math.sqrt(Math.max(1, coverage * 1.6))))
+        this.exposure = this.exposure ? this.exposure + (target - this.exposure) * Math.min(1, dt * 4) : target
+        u.uOpacity.value = this.exposure
+      }
       this._stepPhysics(dt)
+      this._governQuality(dt)
     }
-    this.renderer.render(this.scene, this.camera)
+    if (this.glowOn) this.composer.render(dt)
+    else this.renderer.render(this.scene, this.camera)
     this._drawOverlay()
   }
 
@@ -1025,6 +1184,7 @@ export class CloudRenderer {
     el.removeEventListener('wheel', this._onWheel)
     el.removeEventListener('dblclick', this._onDbl)
     this._disposeCloud()
+    this.composer?.dispose()
     this.material.dispose()
     this.renderer.dispose()
     el.remove()

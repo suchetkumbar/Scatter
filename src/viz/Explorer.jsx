@@ -52,7 +52,17 @@ function useInsets(compact) {
  * The viewer: the particle cloud plus its controls. `compact` hides all chrome
  * (used on the landing page); `layout` / `onLayoutChange` make the layout controlled.
  */
-export default function Explorer({ rows, mapping, title, meta, actions, compact = false, layout: layoutProp, onLayoutChange }) {
+export default function Explorer({
+  rows,
+  mapping,
+  title,
+  meta,
+  actions,
+  compact = false,
+  layout: layoutProp,
+  onLayoutChange,
+  quality = 'auto',
+}) {
   const cloud = useRef(null)
   const reduced = useReducedMotion()
   const insets = useInsets(compact)
@@ -104,6 +114,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
   const [catMask, setCatMask] = useState(ALL_ON)
   const [pointScale, setPointScale] = useState(1)
   const [repel, setRepel] = useState(() => !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  const [glow, setGlow] = useState(true)
   const [hover, setHover] = useState(null)
   const [legendFocus, setLegendFocus] = useState(null)
   useEffect(() => {
@@ -213,6 +224,9 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
         insets={insets}
         pointScale={pointScale}
         repel={repel}
+        glow={glow}
+        quality={quality}
+        vignette={!compact}
         reducedMotion={reduced}
         onHover={onHover}
       />
@@ -354,6 +368,10 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
             <label className="check-row">
               <input type="checkbox" checked={repel} onChange={(e) => setRepel(e.target.checked)} />
               <span>Pointer pushes points</span>
+            </label>
+            <label className="check-row">
+              <input type="checkbox" checked={glow} onChange={(e) => setGlow(e.target.checked)} />
+              <span>Glow where points overlap</span>
             </label>
           </section>
         </aside>
