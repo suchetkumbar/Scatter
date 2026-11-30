@@ -67,6 +67,10 @@ export function makeSampleRows(n = 9000, seed = 7) {
       SYLL[Math.floor(rand() * SYLL.length)].slice(1) +
       SYLL[Math.floor(rand() * SYLL.length)] +
       `-${String(i + 1).padStart(4, '0')}`
+    // A made-up discovery date: brighter stars tend to be found earlier (1975–2025).
+    const lumRank = 1 / (1 + Math.exp(Math.log10(lum) * 1.6))
+    const year = 1975 + Math.min(49.99, Math.max(0, lumRank * 46 + gauss() * 4 + 2))
+    const day = new Date(Date.UTC(Math.floor(year), 0, 1) + (year % 1) * 365 * 86400000)
     rows.push({
       id: i + 1,
       name,
@@ -76,6 +80,7 @@ export function makeSampleRows(n = 9000, seed = 7) {
       log_luminosity: +Math.log10(lum).toFixed(3),
       temperature_k: temp,
       distance_kpc: +dist.toFixed(2),
+      discovered: day.toISOString().slice(0, 10),
     })
   }
   return rows

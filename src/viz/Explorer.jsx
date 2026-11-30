@@ -2,6 +2,9 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } f
 import ParticleCloud from './ParticleCloud.jsx'
 import { requestLayout } from './layoutClient.js'
 import { makeOverlay } from './axes.js'
+import ReplayBar from './ReplayBar.jsx'
+import { profileColumns } from '../lib/parse.js'
+import { sequenceColumns } from '../lib/sequence.js'
 import { availableLayouts, computeLayout } from '../lib/layouts.js'
 import { buildPoints, colorArray, formatNumber, SEQUENTIAL_STOPS, MAX_CATEGORY_SLOTS } from '../lib/points.js'
 
@@ -55,6 +58,9 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
   const insets = useInsets(compact)
   const points = useMemo(() => buildPoints(rows, mapping), [rows, mapping])
   const layouts = useMemo(() => availableLayouts(points), [points])
+  const sequences = useMemo(() => (compact ? [] : sequenceColumns(rows, profileColumns(rows))), [rows, compact])
+  const [replaying, setReplaying] = useState(false)
+  useEffect(() => setReplaying(false), [points])
 
   // ── layout ──
   const scatterLayout = useMemo(() => computeLayout('scatter', points), [points])
@@ -166,6 +172,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
       if (e.key === '+' || e.key === '=') cloud.current?.zoomIn()
       else if (e.key === '-' || e.key === '_') cloud.current?.zoomOut()
       else if (e.key === '0') cloud.current?.reset()
+      else if ((e.key === 'r' || e.key === 'R') && sequences.length) setReplaying((v) => !v)
       else if (/^[1-4]$/.test(e.key)) {
         const l = layouts[+e.key - 1]
         if (l?.enabled) switchTo(l.id)
@@ -173,7 +180,7 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [compact, layouts, switchTo])
+  }, [compact, layouts, switchTo, sequences.length])
 
   const toggleCat = (slot, solo) =>
     setCatMask((m) => {
@@ -352,7 +359,20 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
         </aside>
       )}
 
-      {!compact && (
+      {!compact && replaying && (
+        <div className="layout-switch">
+          <ReplayBar
+            controller={cloud}
+            rows={rows}
+            points={points}
+            columns={sequences}
+            reduced={reduced}
+            onClose={() => setReplaying(false)}
+          />
+        </div>
+      )}
+
+      {!compact && !replaying && (
         <nav className="layout-switch" aria-label="Arrange points">
           <div className="segmented">
             {layouts.map((l, i) => (
@@ -369,6 +389,15 @@ export default function Explorer({ rows, mapping, title, meta, actions, compact 
                 {l.label}
               </button>
             ))}
+            {sequences.length > 0 && (
+              <>
+                <span className="seg-divider" aria-hidden />
+                <button title={`Replay by ${sequences[0].name} (key R)`} onClick={() => setReplaying(true)}>
+                  <ReplayIcon />
+                  Replay
+                </button>
+              </>
+            )}
           </div>
         </nav>
       )}
@@ -434,6 +463,14 @@ function LayoutIcon({ id }) {
     </svg>
   )
 }
+
+const ReplayIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+    <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" strokeLinecap="round" />
+    <path d="M2 2.5v3h3" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M7 5.8v4.4L10.4 8Z" fill="currentColor" stroke="none" />
+  </svg>
+)
 
 const FitIcon = () => (
   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>

@@ -58,6 +58,7 @@ const POINT_VERT = /* glsl */ `
   attribute float aVisPrev;
   attribute float aCat;
   attribute float aIdx;
+  attribute float aOrder;
 
   uniform sampler2D tDyn;
   uniform float uUseDyn;
@@ -73,6 +74,7 @@ const POINT_VERT = /* glsl */ `
   uniform float uFocusAmt;
   uniform float uFocusDim;
   uniform float uPulse;
+  uniform float uReplay;
 
   varying vec3  vColor;
   varying float vAlpha;
@@ -103,6 +105,14 @@ const POINT_VERT = /* glsl */ `
       } else {
         alpha *= mix(1.0, uFocusDim, uFocusAmt);
       }
+    }
+
+    // Replay: a point appears when playback reaches it, as a brief bright spark.
+    if (uReplay >= 0.0) {
+      float rv = clamp((uReplay - aOrder) / 0.025, 0.0, 1.0);
+      if (uReplay < aOrder) alpha = 0.0;
+      size *= mix(2.6, 1.0, rv);
+      col = mix(vec3(1.0), col, rv);
     }
 
     float energy = clamp(length(off) / max(uRadius, 1e-6), 0.0, 1.0);
@@ -176,6 +186,7 @@ export class CloudRenderer {
     this.anim = { morph: 1, morphDur: MORPH_MS, stagger: MORPH_STAGGER, color: 1, vis: 1, focus: 0, focusTarget: 0, focusAt: 0 }
     this.overlay = null
     this.prevOverlay = null
+    this.replay = { order: null, p: -1, playing: false, duration: 9000, onProgress: null }
 
     const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'high-performance' })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
@@ -215,6 +226,7 @@ export class CloudRenderer {
         uFocusAmt: { value: 0 },
         uFocusDim: { value: 0.25 },
         uPulse: { value: 0 },
+        uReplay: { value: -1 },
         uOpacity: { value: 0.88 },
       },
     })
@@ -275,11 +287,13 @@ export class CloudRenderer {
     geom.setAttribute('aColorPrev', new THREE.BufferAttribute(Float32Array.from(colors), 3))
     geom.setAttribute('aVis', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1))
     geom.setAttribute('aVisPrev', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1))
+    geom.setAttribute('aOrder', new THREE.BufferAttribute(new Float32Array(n), 1))
     geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6)
     this.geometry = geom
     this.cloud = new THREE.Points(geom, this.material)
     this.scene.add(this.cloud)
     this.visible = new Uint8Array(n).fill(1)
+    this.stopReplay()
     this.target = layout.target
     this.delay = layout.delay
 
@@ -391,6 +405,37 @@ export class CloudRenderer {
   }
   setInsets(insets) {
     this.insets = { ...this.insets, ...insets }
+  }
+
+  // ───────────── replay ─────────────
+
+  /** order: per-point reveal time in 0..1 (from revealOrder). Starts hidden at p = 0. */
+  startReplay(order, onProgress) {
+    if (!this.geometry) return
+    this._setAttr('aOrder', order)
+    this.replay = { order, p: 0, playing: false, duration: 9000, onProgress }
+    this.material.uniforms.uReplay.value = 0
+    this._setHover(-1)
+    onProgress?.(0, false)
+  }
+  playReplay() {
+    if (!this.replay.order || this.reduced) return
+    if (this.replay.p >= 1) this.replay.p = 0
+    this.replay.playing = true
+  }
+  pauseReplay() {
+    this.replay.playing = false
+    this.replay.onProgress?.(this.replay.p, false)
+  }
+  seekReplay(p) {
+    if (!this.replay.order) return
+    this.replay.p = Math.min(1, Math.max(0, p))
+    this.material.uniforms.uReplay.value = this.replay.p
+    this.replay.onProgress?.(this.replay.p, this.replay.playing)
+  }
+  stopReplay() {
+    this.replay = { order: null, p: -1, playing: false, duration: 9000, onProgress: null }
+    this.material.uniforms.uReplay.value = -1
   }
 
   get morphing() {
@@ -521,7 +566,7 @@ export class CloudRenderer {
           const dx = pos[i * 2] - wx
           const dy = pos[i * 2 + 1] - wy
           const d = dx * dx + dy * dy
-          if (d <= bestD && this.visible[i]) {
+          if (d <= bestD && this.visible[i] && (!this.replay.order || this.replay.order[i] <= this.replay.p)) {
             bestD = d
             best = i
           }
@@ -768,6 +813,13 @@ export class CloudRenderer {
       a.focus += (a.focusTarget - a.focus) * (1 - Math.exp(-dt * (this.reduced ? 60 : 12)))
       const age = (performance.now() - a.focusAt) / 1000
       u.uPulse.value = this.reduced || a.focusTarget === 0 ? 0 : 0.5 * Math.exp(-age * 3.2) * Math.abs(Math.sin(age * 7))
+      const rp = this.replay
+      if (rp.order && rp.playing) {
+        rp.p = Math.min(1, rp.p + (dt * 1000) / rp.duration)
+        if (rp.p >= 1) rp.playing = false
+        u.uReplay.value = rp.p
+        rp.onProgress?.(rp.p, rp.playing)
+      }
       u.uMorph.value = a.morph
       u.uColorT.value = a.color
       u.uVisT.value = a.vis

@@ -2,7 +2,7 @@ import { supabase, createShareClient, BUCKET } from './supabase.js'
 import { parseFile } from './parse.js'
 
 const COLUMNS =
-  'id, name, file_type, row_count, size_bytes, columns, mapping, is_shared, share_token, created_at, updated_at'
+  'id, name, file_type, row_count, size_bytes, columns, mapping, preview, is_shared, share_token, created_at, updated_at'
 
 function fail(error, fallback) {
   if (error) throw new Error(error.message || fallback)
@@ -29,7 +29,7 @@ export async function getDataset(id) {
 }
 
 /** Uploads the original file, then records its metadata. Rolls the file back if the insert fails. */
-export async function createDataset({ file, name, fileType, rowCount, columns, mapping }) {
+export async function createDataset({ file, name, fileType, rowCount, columns, mapping, preview }) {
   const { data: auth } = await supabase.auth.getUser()
   const user = auth?.user
   if (!user) throw new Error('You are signed out. Sign in again to save.')
@@ -54,6 +54,7 @@ export async function createDataset({ file, name, fileType, rowCount, columns, m
       size_bytes: file.size,
       columns,
       mapping,
+      preview: preview ?? null,
     })
     .select(COLUMNS)
     .single()

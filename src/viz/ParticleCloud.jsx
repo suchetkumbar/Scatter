@@ -82,6 +82,13 @@ const ParticleCloud = forwardRef(function ParticleCloud(
     zoomOut: () => r.current?.zoomBy(1.6),
     reset: () => r.current?.resetView(),
     fitVisible: () => r.current?.fitVisible(),
+    replay: {
+      start: (order, onProgress) => r.current?.startReplay(order, onProgress),
+      play: () => r.current?.playReplay(),
+      pause: () => r.current?.pauseReplay(),
+      seek: (p) => r.current?.seekReplay(p),
+      stop: () => r.current?.stopReplay(),
+    },
   }))
 
   return <div ref={host} className={className} />

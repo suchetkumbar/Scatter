@@ -13,6 +13,7 @@ import {
 } from '../lib/parse.js'
 import { createDataset } from '../lib/datasets.js'
 import { makeSampleFile, SAMPLE_MAPPING, SAMPLE_NAME } from '../lib/sample.js'
+import { makePreview } from '../lib/preview.js'
 
 const EMPTY_MAPPING = { mode: 'xy', x: '', y: '', value: '', label: '', category: '' }
 
@@ -87,6 +88,7 @@ export default function NewDataset() {
         rowCount: parsed.rows.length,
         columns: parsed.columns.map(({ name, type }) => ({ name, type })),
         mapping,
+        preview: makePreview(parsed.rows, mapping),
       })
       navigate(`/app/d/${ds.id}`)
     } catch (e) {

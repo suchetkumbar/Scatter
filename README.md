@@ -17,11 +17,11 @@ value range or category, zoom and pan, and share a read-only link.
 |---|---|
 | **Auth** | Email/password (with confirmation and password reset) and Google sign-in via Supabase Auth. `/app/*` routes are protected. |
 | **Upload** | Drag-and-drop or pick a `.csv` / `.json` / `.geojson` file. It is parsed in the browser with PapaParse. Files over **20 MB** or **100,000 rows** are rejected with a clear message before anything is uploaded. |
-| **Column mapping** | Detected columns (with types) and the first rows are shown. Pick X/Y **or** latitude/longitude, plus optional value, label and category. A live mini-preview redraws as you choose. Sensible columns are pre-selected. |
-| **Viewer** | One point per row in `THREE.Points`. Four arrangements of the same points, and every point travels between them on the GPU with a staggered morph: **Scatter** (X/Y or a map, with real axes or a lat/lng graticule), **Groups** (a sunflower cluster per category, area = count), **Distribution** (a dot histogram of the value, stacked by category), **Ranked** (a grid sorted by value). Points condense into place on load; filters fade points to ghosts; colour changes crossfade; pointing at a legend entry highlights its group. Cursor push is a GPU spring simulation. Tooltip with the row's fields, value-range filter with live min/median/max, legend with share bars, eased zoom/pan, double-click to zoom, zoom-to-shown, keys `1`–`4`, `+` `-` `0`. Reduced-motion users get instant transitions. |
-| **Dashboard** | Your datasets with open, inline rename, delete (two-step confirm), and a share toggle that creates a read-only link. |
+| **Column mapping** | Detected columns (with types) and the first rows are shown. Pick X/Y **or** latitude/longitude, plus optional value, label and category. In the live preview, points glide to their new positions whenever a column changes, so you can see what each choice does. Sensible columns are pre-selected. |
+| **Viewer** | One point per row in `THREE.Points`. Four arrangements of the same points, and every point travels between them on the GPU with a staggered morph: **Scatter** (X/Y or a map, with real axes or a lat/lng graticule), **Groups** (a sunflower cluster per category, area = count), **Distribution** (a dot histogram of the value, stacked by category), **Ranked** (a grid sorted by value). Points condense into place on load; filters fade points to ghosts; colour changes crossfade; pointing at a legend entry highlights its group. Cursor push is a GPU spring simulation. Tooltip with the row's fields, value-range filter with live min/median/max, legend with share bars, eased zoom/pan, double-click to zoom, zoom-to-shown, keys `1`–`4`, `+` `-` `0`. **Replay** (when a date, time or sequence column exists): points appear in that order as sparks, with play/pause and a scrubber showing the date and row count; key `R`. Reduced-motion users get instant transitions and no autoplay. |
+| **Dashboard** | Your datasets, each with a thumbnail of its cloud (≈400 points stored in `datasets.preview` at upload), plus open, inline rename, delete (two-step confirm), and a share toggle that creates a read-only link. |
 | **Security** | Row-level security on the table **and** the storage bucket. Owners can read and write only their own datasets. A shared dataset is readable, never writable, by anyone holding its link, and shared datasets cannot be listed or enumerated. |
-| **Sample data** | “Load sample dataset” (dashboard, upload page, landing page) generates a 9,000-row synthetic galaxy survey and runs it through the normal upload flow. |
+| **Sample data** | “Load sample dataset” (dashboard, upload page, landing page) generates a 9,000-row synthetic galaxy survey, with a made-up discovery date so Replay has something to play, and runs it through the normal upload flow. |
 
 ## Quick start (local)
 
@@ -38,6 +38,10 @@ npm run build                   # production build into dist/
 ## Supabase setup
 
 ### 1. Create the schema, bucket and policies
+
+> **Upgrading an existing project?** Run the same SQL again. It is idempotent and adds the
+> `preview` column (dashboard thumbnails) to an existing `datasets` table.
+
 
 Open your project → **SQL Editor** → New query, paste the SQL at the
 [bottom of this README](#sql-tables-storage-and-rls) (the same file lives at
@@ -135,11 +139,14 @@ src/
     datasets.js           CRUD, storage upload/download, sharing
     sample.js             deterministic synthetic galaxy dataset
     layouts.js            the four arrangements (pure, unit-tested)
+    sequence.js           detects date/sequence columns and builds the Replay order
+    preview.js            the small point sketch stored for dashboard thumbnails
   viz/
     CloudRenderer.js      three.js renderer: staggered GPU morphs, crossfades, spring physics, picking, eased camera
     axes.js               2D overlay: axes, graticule, group labels, histogram and rank axes
     layoutWorker.js       runs layout maths off the main thread
     layoutClient.js       worker client with main-thread fallback
+    ReplayBar.jsx         play/pause/scrub controls for Replay
     ParticleCloud.jsx     React wrapper
     Explorer.jsx          viewer UI: legend, range filter, tooltip, controls
   pages/                  Landing, Login, ResetPassword, Dashboard, NewDataset, Viewer, SharedView
@@ -210,6 +217,7 @@ create table if not exists public.datasets (
   size_bytes   bigint  not null check (size_bytes between 1 and 20971520),
   columns      jsonb   not null default '[]'::jsonb,
   mapping      jsonb   not null,
+  preview      jsonb,  -- ≈400 sampled points for the dashboard thumbnail
   is_shared    boolean not null default false,
   share_token  uuid unique,
   created_at   timestamptz not null default now(),
@@ -219,6 +227,15 @@ create table if not exists public.datasets (
   -- A shared dataset always has a token; an unshared one never does.
   constraint datasets_share_token_matches check ((is_shared and share_token is not null) or (not is_shared and share_token is null))
 );
+
+-- Installs created before thumbnails existed get the column added here.
+alter table public.datasets add column if not exists preview jsonb;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'datasets_preview_small') then
+    alter table public.datasets
+      add constraint datasets_preview_small check (preview is null or octet_length(preview::text) <= 32768);
+  end if;
+end $$;
 
 create index if not exists datasets_owner_created_idx on public.datasets (owner_id, created_at desc);
 

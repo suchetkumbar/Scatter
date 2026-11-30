@@ -12,6 +12,7 @@ create table if not exists public.datasets (
   size_bytes   bigint  not null check (size_bytes between 1 and 20971520),
   columns      jsonb   not null default '[]'::jsonb,
   mapping      jsonb   not null,
+  preview      jsonb,  -- ≈400 sampled points for the dashboard thumbnail
   is_shared    boolean not null default false,
   share_token  uuid unique,
   created_at   timestamptz not null default now(),
@@ -21,6 +22,15 @@ create table if not exists public.datasets (
   -- A shared dataset always has a token; an unshared one never does.
   constraint datasets_share_token_matches check ((is_shared and share_token is not null) or (not is_shared and share_token is null))
 );
+
+-- Installs created before thumbnails existed get the column added here.
+alter table public.datasets add column if not exists preview jsonb;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'datasets_preview_small') then
+    alter table public.datasets
+      add constraint datasets_preview_small check (preview is null or octet_length(preview::text) <= 32768);
+  end if;
+end $$;
 
 create index if not exists datasets_owner_created_idx on public.datasets (owner_id, created_at desc);
 

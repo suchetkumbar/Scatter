@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import TopBar from '../components/TopBar.jsx'
 import { deleteDataset, listDatasets, renameDataset, setShared, shareUrl } from '../lib/datasets.js'
+import { previewColor } from '../lib/preview.js'
 
 const fmtSize = (b) => (b > 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`)
 const fmtDate = (s) => new Date(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
@@ -142,6 +143,9 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
 
   return (
     <li className={`dataset card ${busy ? 'busy' : ''}`}>
+      <Link to={`/app/d/${d.id}`} className="dataset-thumb" aria-label={`Open ${d.name}`} tabIndex={-1}>
+        <Thumbnail preview={d.preview} />
+      </Link>
       <div className="dataset-main">
         {editing ? (
           <input
@@ -213,5 +217,30 @@ function DatasetRow({ d, onChange, onDelete, onError }) {
         </button>
       </div>
     </li>
+  )
+}
+
+/** A small SVG sketch of the dataset from its stored preview points. */
+function Thumbnail({ preview }) {
+  if (!preview?.p?.length) {
+    return (
+      <svg viewBox="0 0 112 72" aria-hidden>
+        <text x="56" y="40" textAnchor="middle" fontSize="10" fill="#5d6579">
+          No preview
+        </text>
+      </svg>
+    )
+  }
+  const dots = []
+  const r = preview.p.length / 3 > 250 ? 0.022 : 0.03
+  for (let i = 0; i < preview.p.length; i += 3) {
+    dots.push(
+      <circle key={i} cx={preview.p[i]} cy={-preview.p[i + 1]} r={r} fill={previewColor(preview.mode, preview.p[i + 2])} />,
+    )
+  }
+  return (
+    <svg viewBox="-1.12 -1.12 2.24 2.24" preserveAspectRatio="xMidYMid meet" aria-hidden>
+      <g opacity="0.9">{dots}</g>
+    </svg>
   )
 }
