@@ -31,7 +31,9 @@ export function fadeTicks(id, values) {
   for (const [k, t] of f.ticks) {
     t.to = wanted.has(k) ? 1 : 0
     const step = dt / FADE_MS
-    t.a = t.to > t.a ? Math.min(1, t.a + step) : Math.max(0, t.a - step)
+    // Move toward the target and stop there; a settled tick must not change.
+    if (t.a < t.to) t.a = Math.min(t.to, t.a + step)
+    else if (t.a > t.to) t.a = Math.max(t.to, t.a - step)
     if (t.a <= 0 && t.to === 0) f.ticks.delete(k)
     else out.push({ v: t.v, a: t.a })
   }
